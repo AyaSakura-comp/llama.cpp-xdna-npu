@@ -117,6 +117,18 @@ struct llama_context {
 
     void detach_threadpool();
 
+#ifdef GGML_HIP_XDNA_PREFILL
+    friend bool llama_xdna_full_prefill_run(
+            llama_context & lctx,
+            const llama_ubatch & ubatch,
+            llama_memory_context_i * mctx,
+            int32_t n_outputs,
+            int64_t n_outputs_prev,
+            int64_t n_tokens_prev,
+            bool write_h_nextn,
+            bool & out_extract_all_idxs);
+#endif
+
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
 
     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);

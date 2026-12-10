@@ -9,6 +9,9 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#ifdef GGML_HIP_XDNA_PREFILL
+#include "xdna-full-prefill-qwen4.h"
+#endif
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -2287,8 +2290,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+#ifdef GGML_HIP_XDNA_PREFILL
+    bool xdna_full_elig = llama_xdna_full_prefill_is_enabled(model, cparams)
+        && (!loras || loras->empty()) && !has_samplers && !has_embd_row && !has_state_row
+        && batch_inp.n_embd == 0 && !batch_inp.tokens.empty()
+        && n_tokens_all >= llama_xdna_full_prefill_min_m();
+    if (xdna_full_elig) {
+        const llama_seq_id s0 = batch_inp.tokens[0].seq_ids.empty() ? 0 : *batch_inp.tokens[0].seq_ids.begin();
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.seq_ids.size() > 1 || (!tok.seq_ids.empty() && *tok.seq_ids.begin() != s0)) {
+                xdna_full_elig = false;
+                break;
+            }
+        }
+    }
+    const uint32_t eff_ubatch = xdna_full_elig
+        ? std::max<uint32_t>(cparams.n_ubatch, llama_xdna_full_prefill_max_ubatch())
+        : cparams.n_ubatch;
+#else
+    const uint32_t eff_ubatch = cparams.n_ubatch;
+#endif
+
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, eff_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }
@@ -2396,6 +2420,25 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             // needs to happen before the graph is built
             n_outputs = n_outputs_new;
         }
+
+#ifdef GGML_HIP_XDNA_PREFILL
+        if (xdna_full_elig && ubatch.n_tokens >= llama_xdna_full_prefill_min_m() && ubatch.n_seqs == 1) {
+            bool xdna_extract_idxs = false;
+            if (llama_xdna_full_prefill_run(*this, ubatch, mctx.get(), n_outputs, n_outputs_prev, n_tokens_prev,
+                                            write_h_nextn, xdna_extract_idxs)) {
+                if (xdna_extract_idxs) {
+                    GGML_ASSERT(ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens);
+                    GGML_ASSERT(embd_batch_idxs.size() == (size_t) n_tokens_prev);
+                    const auto & batch_idxs = ubatch.data->batch_idxs;
+                    embd_batch_idxs.insert(embd_batch_idxs.end(), batch_idxs.begin(), batch_idxs.end());
+                }
+                n_outputs_prev += n_outputs;
+                n_tokens_prev  += ubatch.n_tokens;
+                continue;
+            }
+            GGML_ASSERT(ubatch.n_tokens <= cparams.n_ubatch && "XDNA full prefill failed on expanded ubatch > n_ubatch");
+        }
+#endif
 
         ggml_status status;
 

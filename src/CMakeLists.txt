@@ -44,6 +44,10 @@ set(LLAMA_CORE_SOURCES
     unicode.cpp
 )
 
+if (GGML_HIP_XDNA_PREFILL)
+    list(APPEND LLAMA_CORE_SOURCES xdna-full-prefill-qwen4.cpp)
+endif()
+
 add_library(llama
             ../include/llama.h
             ${LLAMA_CORE_SOURCES}
@@ -71,6 +75,17 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
+
+if (GGML_HIP_XDNA_PREFILL)
+    set(GGML_XDNA_XRT_DIR "/opt/xilinx/xrt" CACHE PATH "XRT install prefix for XDNA2 NPU prefill")
+    find_package(OpenMP REQUIRED)
+    target_compile_definitions(llama PRIVATE GGML_HIP_XDNA_PREFILL)
+    target_include_directories(llama SYSTEM PRIVATE ${GGML_XDNA_XRT_DIR}/include)
+    target_link_directories(llama PRIVATE ${GGML_XDNA_XRT_DIR}/lib)
+    target_link_libraries(llama PRIVATE xrt_coreutil OpenMP::OpenMP_CXX)
+    set_source_files_properties(xdna-full-prefill-qwen4.cpp PROPERTIES
+        COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512bf16;-mfma;-mclflushopt;-O3")
+endif()
 
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)

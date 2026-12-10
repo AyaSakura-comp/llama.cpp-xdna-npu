@@ -5727,10 +5727,17 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            static const bool xdna_full_single = []() {
+                                const char * v = std::getenv("LLAMA_XDNA_FULL_PREFILL");
+                                return v && v[0] == '1';
+                            }();
+                            const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (xdna_full_single && offset != 4) {
+                                    continue;
+                                }
                                 if (offset == 4 && (has_tail_ckpt || slot.ckpt_prompt_end)) {
                                     continue;
                                 }
