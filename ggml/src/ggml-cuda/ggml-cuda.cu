@@ -40,6 +40,7 @@
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/swpipe-decode-gfx1151.cuh"
 #include "ggml-cuda/wmma-gfx1151.cuh"
+#include "ggml-cuda/xdna-prefill-qwen4.h"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -3257,6 +3258,17 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 }
             }
         }
+#ifdef GGML_HIP_XDNA_PREFILL
+        // Disable HIP graph capture ONLY for Prefill graphs (M >= min_m) that dispatch to XDNA2 NPU;
+        // Decode graphs (M <= 32) continue using HIP graphs at 100% full speed!
+        if (use_cuda_graph && ggml_cuda_xdna_prefill_enabled()) {
+            const int min_m = ggml_cuda_xdna_prefill_min_m();
+            if ((node->op == GGML_OP_MUL_MAT && node->src[1] && node->src[1]->ne[1] >= min_m) ||
+                (node->op == GGML_OP_MUL_MAT_ID && node->src[1] && node->src[1]->ne[2] >= min_m)) {
+                use_cuda_graph = false;
+            }
+        }
+#endif
 
         if (!use_cuda_graph) {
             break;

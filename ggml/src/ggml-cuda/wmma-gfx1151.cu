@@ -1,4 +1,5 @@
 #include "wmma-gfx1151.cuh"
+#include "xdna-prefill-qwen4.h"
 #include "ggml-cuda.h"
 #include "ggml-backend-impl.h"
 #include "mmid.cuh"
@@ -5006,6 +5007,12 @@ bool ggml_cuda_gfx1151_wmma_mul_mat(
     if (!wmma1151::common_shape_ok(ctx.device, src0, src1, dst, /*min_m=*/ 64)) {
         return false;
     }
+#ifdef GGML_HIP_XDNA_PREFILL
+    if (ggml_cuda_xdna_prefill_mul_mat(ctx.stream(), src0, src1, dst, out_scale,
+                                       sigmoid_gate, rms_norm_w, rms_norm_eps, rms_head_dim)) {
+        return true;
+    }
+#endif
 
     const int M = (int) src1->ne[1];
     const int N = (int) src0->ne[1];
@@ -5256,6 +5263,11 @@ bool ggml_cuda_gfx1151_wmma_mul_mat_swiglu(
     if (src0_up->type != GGML_TYPE_Q8_0 && src0_up->type != GGML_TYPE_Q5_K) {
         return false;
     }
+#ifdef GGML_HIP_XDNA_PREFILL
+    if (ggml_cuda_xdna_prefill_mul_mat_swiglu(ctx.stream(), src0_up, src0_gate, src1, dst)) {
+        return true;
+    }
+#endif
     const int K = (int) src0_up->ne[0];
     const int N = (int) src0_up->ne[1];
     const int M = (int) src1->ne[1];
@@ -5747,6 +5759,12 @@ bool ggml_cuda_gfx1151_wmma_moe_glu_down(
             dst_reduced->ne[1] * dst_reduced->ne[2] * dst_reduced->ne[3] != ne12) {
             return false;
         }
+#ifdef GGML_HIP_XDNA_PREFILL
+        if (ggml_cuda_xdna_prefill_moe_glu_down(ctx.stream(), src0_up, src0_gate, src1, ids, glu,
+                                                src0_down, dst_down, moe_weights, moe_expert_scale, dst_reduced)) {
+            return true;
+        }
+#endif
     }
 
     cudaStream_t stream = ctx.stream();
@@ -5992,3 +6010,281 @@ bool ggml_cuda_gfx1151_wmma_shexp_gate_mul_add(
     return false;
 #endif
 }
+
+#if defined(GGML_USE_HIP) && defined(GGML_HIP_XDNA_PREFILL)
+
+static __device__ __forceinline__ float xdna_bfp_scale(uint8_t e) {
+    return (e >= 7U) ? __uint_as_float((uint32_t) (e - 6U) << 23) : 0.0f;
+}
+
+static __device__ __forceinline__ float xdna_fast_silu(float x) {
+    return x / (1.0f + __expf(-fminf(fmaxf(x, -40.0f), 40.0f)));
+}
+
+__global__ void __launch_bounds__(256)
+xdna_unpack_dense_bfp_to_f32_kernel(
+        const uint8_t * __restrict__ src,
+        float * __restrict__ dst,
+        size_t sd1,
+        int valid_m,
+        int P, int NC, int NW, int CH, int YS,
+        int split_k, int fuse_swiglu,
+        float out_scale, int col_offset) {
+#if GFX1151_WMMA_DEV
+    const int nt = 8 / CH;
+    const int RPJ = 4 / YS;
+    const int n_out_c8 = fuse_swiglu ? 64 : (split_k ? (nt * NW * 4) : (nt * NC * NW * 4));
+    const int m = blockIdx.x;
+    if (m >= valid_m) return;
+
+    const int p = m >> 8;
+    const int rem = m & 255;
+    const int rcore = rem >> 6;
+    const int ys = rcore / RPJ;
+    const int rpj = rcore % RPJ;
+    const int in_c = rem & 63;
+    const int rp = in_c >> 4;
+    const int r2 = (in_c >> 3) & 1;
+    const int r8 = in_c & 7;
+
+    float * dst_row = dst + (size_t) m * sd1 + col_offset;
+
+    for (int c8 = threadIdx.x; c8 < n_out_c8; c8 += blockDim.x) {
+        if (fuse_swiglu) {
+            const int nw_g = c8 >> 2;
+            const int nw_u = 16 + nw_g;
+            const int q    = (c8 >> 1) & 1;
+            const int cb   = c8 & 1;
+            const size_t idx_g = (((((((((size_t) ys * NC + 0) * P + p) * NW + nw_g) * RPJ + rpj) * 4 + rp) * 2 + q) * 2 + cb) * 2 + r2);
+            const size_t idx_u = (((((((((size_t) ys * NC + 0) * P + p) * NW + nw_u) * RPJ + rpj) * 4 + rp) * 2 + q) * 2 + cb) * 2 + r2);
+            const uint8_t * pg = src + idx_g * 72 + r8 * 9;
+            const uint8_t * pu = src + idx_u * 72 + r8 * 9;
+            const float sg = xdna_bfp_scale(pg[0]);
+            const float su = xdna_bfp_scale(pu[0]);
+            float4 o0, o1;
+            o0.x = xdna_fast_silu((float) (int8_t) pg[1] * sg) * ((float) (int8_t) pu[1] * su);
+            o0.y = xdna_fast_silu((float) (int8_t) pg[2] * sg) * ((float) (int8_t) pu[2] * su);
+            o0.z = xdna_fast_silu((float) (int8_t) pg[3] * sg) * ((float) (int8_t) pu[3] * su);
+            o0.w = xdna_fast_silu((float) (int8_t) pg[4] * sg) * ((float) (int8_t) pu[4] * su);
+            o1.x = xdna_fast_silu((float) (int8_t) pg[5] * sg) * ((float) (int8_t) pu[5] * su);
+            o1.y = xdna_fast_silu((float) (int8_t) pg[6] * sg) * ((float) (int8_t) pu[6] * su);
+            o1.z = xdna_fast_silu((float) (int8_t) pg[7] * sg) * ((float) (int8_t) pu[7] * su);
+            o1.w = xdna_fast_silu((float) (int8_t) pg[8] * sg) * ((float) (int8_t) pu[8] * su);
+            reinterpret_cast<float4 *>(dst_row + c8 * 8)[0] = o0;
+            reinterpret_cast<float4 *>(dst_row + c8 * 8)[1] = o1;
+        } else if (split_k) {
+            const int nt_i = c8 / (NW * 4);
+            const int remc = c8 % (NW * 4);
+            const int nw   = remc >> 2;
+            const int q    = (remc >> 1) & 1;
+            const int cb   = remc & 1;
+            float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+            for (int nc = 0; nc < NC; ++nc) {
+                const size_t idx = ((((((((((size_t) nt_i * YS + ys) * NC + nc) * P + p) * NW + nw) * RPJ + rpj) * 4 + rp) * 2 + q) * 2 + cb) * 2 + r2);
+                const uint8_t * pb = src + idx * 72 + r8 * 9;
+                const float sc = xdna_bfp_scale(pb[0]) * out_scale;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    v[i] += (float) (int8_t) pb[1 + i] * sc;
+                }
+            }
+            reinterpret_cast<float4 *>(dst_row + c8 * 8)[0] = make_float4(v[0], v[1], v[2], v[3]);
+            reinterpret_cast<float4 *>(dst_row + c8 * 8)[1] = make_float4(v[4], v[5], v[6], v[7]);
+        } else {
+            const int nt_i = c8 / (NC * NW * 4);
+            const int rem0 = c8 % (NC * NW * 4);
+            const int nc   = rem0 / (NW * 4);
+            const int rem1 = rem0 % (NW * 4);
+            const int nw   = rem1 >> 2;
+            const int q    = (rem1 >> 1) & 1;
+            const int cb   = rem1 & 1;
+            const size_t idx = ((((((((((size_t) nt_i * YS + ys) * NC + nc) * P + p) * NW + nw) * RPJ + rpj) * 4 + rp) * 2 + q) * 2 + cb) * 2 + r2);
+            const uint8_t * pb = src + idx * 72 + r8 * 9;
+            const float sc = xdna_bfp_scale(pb[0]) * out_scale;
+            float4 o0 = make_float4((float) (int8_t) pb[1] * sc, (float) (int8_t) pb[2] * sc,
+                                    (float) (int8_t) pb[3] * sc, (float) (int8_t) pb[4] * sc);
+            float4 o1 = make_float4((float) (int8_t) pb[5] * sc, (float) (int8_t) pb[6] * sc,
+                                    (float) (int8_t) pb[7] * sc, (float) (int8_t) pb[8] * sc);
+            reinterpret_cast<float4 *>(dst_row + c8 * 8)[0] = o0;
+            reinterpret_cast<float4 *>(dst_row + c8 * 8)[1] = o1;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(src, dst, sd1, valid_m, P, NC, NW, CH, YS, split_k, fuse_swiglu, out_scale, col_offset);
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+xdna_preproc_sigmul_f32_kernel(
+        const uint8_t * __restrict__ X, size_t nb_x1,
+        const uint8_t * __restrict__ G, size_t nb_g1,
+        const float   * __restrict__ w_norm,
+        float eps,
+        float * __restrict__ dst,
+        int M, int K) {
+#if GFX1151_WMMA_DEV
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const float4 * x_row = reinterpret_cast<const float4 *>(X + (size_t) m * nb_x1);
+    const float4 * g_row = reinterpret_cast<const float4 *>(G + (size_t) m * nb_g1);
+    float4 * d_row = reinterpret_cast<float4 *>(dst + (size_t) m * K);
+
+    if (w_norm != nullptr) {
+        const int tid  = threadIdx.x;
+        const int wave = tid >> 5;
+        const int lane = tid & 31;
+        const float4 wn = reinterpret_cast<const float4 *>(w_norm)[lane];
+        const int H = K >> 7;
+        for (int h = wave; h < H; h += 8) {
+            const int idx4 = (h << 5) + lane;
+            const float4 xv = x_row[idx4];
+            const float4 gv = g_row[idx4];
+            float ss = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+            for (int off = 16; off > 0; off >>= 1) {
+                ss += __shfl_xor(ss, off, 32);
+            }
+            const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+            d_row[idx4] = make_float4(
+                xv.x * inv_rms * wn.x * (1.0f / (1.0f + __expf(-gv.x))),
+                xv.y * inv_rms * wn.y * (1.0f / (1.0f + __expf(-gv.y))),
+                xv.z * inv_rms * wn.z * (1.0f / (1.0f + __expf(-gv.z))),
+                xv.w * inv_rms * wn.w * (1.0f / (1.0f + __expf(-gv.w))));
+        }
+    } else {
+        const int K4 = K >> 2;
+        for (int i = threadIdx.x; i < K4; i += blockDim.x) {
+            const float4 xv = x_row[i];
+            const float4 gv = g_row[i];
+            d_row[i] = make_float4(
+                xv.x * (1.0f / (1.0f + __expf(-gv.x))),
+                xv.y * (1.0f / (1.0f + __expf(-gv.y))),
+                xv.z * (1.0f / (1.0f + __expf(-gv.z))),
+                xv.w * (1.0f / (1.0f + __expf(-gv.w))));
+        }
+    }
+#else
+    GGML_UNUSED_VARS(X, nb_x1, G, nb_g1, w_norm, eps, dst, M, K);
+#endif
+}
+
+void ggml_cuda_xdna_hip_unpack_dense_bfp_to_f32(
+        const uint8_t * d_bfp,
+        float * d_out,
+        size_t sd1,
+        int valid_m,
+        int P, int NC, int NW, int CH, int YS,
+        int split_k, int fuse_swiglu,
+        float out_scale, int col_offset,
+        void * hip_stream) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(hip_stream);
+    xdna_unpack_dense_bfp_to_f32_kernel<<<(unsigned) valid_m, 256, 0, stream>>>(
+        d_bfp, d_out, sd1, valid_m, P, NC, NW, CH, YS, split_k, fuse_swiglu, out_scale, col_offset);
+}
+
+void ggml_cuda_xdna_hip_preproc_sigmul_f32(
+        const uint8_t * d_x, size_t nb_x1,
+        const uint8_t * d_g, size_t nb_g1,
+        const float * d_rms_w, float rms_eps,
+        float * d_out_f32, int M, int K,
+        void * hip_stream) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(hip_stream);
+    xdna_preproc_sigmul_f32_kernel<<<(unsigned) M, 256, 0, stream>>>(
+        d_x, nb_x1, d_g, nb_g1, d_rms_w, rms_eps, d_out_f32, M, K);
+}
+
+__global__ void __launch_bounds__(256)
+xdna_pack_dense_a_v11_kernel(
+        const uint8_t * __restrict__ X,
+        size_t nb_x1,
+        int is_bf16,
+        int row_offset,
+        int valid_m,
+        int k_offset,
+        int P, int KB, int CH,
+        uint8_t * __restrict__ dst) {
+#if GFX1151_WMMA_DEV
+    const int m_local = blockIdx.x;
+    const int n_b8 = CH * KB;
+    const int b8 = threadIdx.x;
+    if (b8 >= n_b8) return;
+
+    const int c  = b8 / KB;
+    const int kb = b8 % KB;
+    const int p     = m_local >> 8;
+    const int rcore = (m_local >> 6) & 3;
+    const int rp    = (m_local >> 4) & 3;
+    const int r16   = m_local & 15;
+    const int nt    = 8 / CH;
+
+    const size_t rp_bytes   = (size_t) KB * 144;
+    const size_t a_obj      = 4 * rp_bytes;
+    const size_t p_bytes    = 4 * a_obj;
+    const size_t col_stride = (size_t) P * p_bytes;
+    const size_t in_col_off = (size_t) p * p_bytes + (size_t) rcore * a_obj +
+                              (size_t) rp * rp_bytes + (size_t) kb * 144 + (size_t) r16 * 9;
+
+    uint8_t out9[9];
+    if (m_local >= valid_m) {
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) out9[i] = 0;
+    } else {
+        float v[8];
+        const uint8_t * row_b = X + (size_t) (row_offset + m_local) * nb_x1;
+        const int k0 = k_offset + b8 * 8;
+        if (is_bf16) {
+            const uint16_t * sp = reinterpret_cast<const uint16_t *>(row_b) + k0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                v[i] = __uint_as_float((uint32_t) sp[i] << 16);
+            }
+        } else {
+            const float4 * sp = reinterpret_cast<const float4 *>(row_b + (size_t) k0 * sizeof(float));
+            const float4 a = sp[0];
+            const float4 b = sp[1];
+            v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+            v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+        }
+        float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                           fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+        if (amax == 0.0f) {
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) out9[i] = 0;
+        } else {
+            float scaled = amax * (1.0f / 127.0f);
+            uint32_t bits = __float_as_uint(scaled);
+            int exp_u = (int) ((bits >> 23) & 0xFFU) - 127 + ((bits & 0x7FFFFFU) != 0U ? 1 : 0);
+            int exp_b = exp_u + 133;
+            if (exp_b < 0) exp_b = 0;
+            if (exp_b > 255) exp_b = 255;
+            float inv_s = __uint_as_float((uint32_t) (127 - (exp_b - 133)) << 23);
+            out9[0] = (uint8_t) exp_b;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                int q = __float2int_rn(v[i] * inv_s);
+                q = max(-128, min(127, q));
+                out9[1 + i] = (uint8_t) (int8_t) q;
+            }
+        }
+    }
+
+    for (int rep = 0; rep < nt; ++rep) {
+        uint8_t * dp = dst + (size_t) (rep * CH + c) * col_stride + in_col_off;
+        #pragma unroll
+        for (int i = 0; i < 9; ++i) dp[i] = out9[i];
+    }
+#else
+    GGML_UNUSED_VARS(X, nb_x1, is_bf16, row_offset, valid_m, k_offset, P, KB, CH, dst);
+#endif
+}
+
+void ggml_cuda_xdna_hip_pack_dense_a_v11(
+        const uint8_t * d_x, size_t nb_x1, int is_bf16,
+        int row_offset, int valid_m, int k_offset,
+        int P, int KB, int CH,
+        uint8_t * d_bfp_a, void * hip_stream) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(hip_stream);
+    xdna_pack_dense_a_v11_kernel<<<(unsigned) (P * 256), 256, 0, stream>>>(
+        d_x, nb_x1, is_bf16, row_offset, valid_m, k_offset, P, KB, CH, d_bfp_a);
+}
+
+#endif // GGML_USE_HIP && GGML_HIP_XDNA_PREFILL

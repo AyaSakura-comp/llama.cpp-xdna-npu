@@ -138,3 +138,17 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+if (GGML_HIP_XDNA_PREFILL)
+    set(GGML_XDNA_XRT_DIR "/opt/xilinx/xrt" CACHE PATH "XRT install prefix for XDNA2 NPU prefill")
+    find_package(OpenMP REQUIRED)
+    target_sources(ggml-hip PRIVATE ../ggml-cuda/xdna-prefill-qwen4.cpp ../ggml-cuda/xdna-prefill-qwen4.h)
+    set_source_files_properties(../ggml-cuda/xdna-prefill-qwen4.cpp PROPERTIES
+        LANGUAGE CXX
+        COMPILE_OPTIONS "-O3;-march=native;-fopenmp"
+    )
+    target_compile_definitions(ggml-hip PRIVATE GGML_HIP_XDNA_PREFILL __HIP_PLATFORM_AMD__)
+    target_include_directories(ggml-hip PRIVATE ${GGML_XDNA_XRT_DIR}/include ${ROCM_PATH}/include)
+    target_link_directories(ggml-hip PRIVATE ${GGML_XDNA_XRT_DIR}/lib)
+    target_link_libraries(ggml-hip PRIVATE xrt_coreutil OpenMP::OpenMP_CXX)
+endif()
