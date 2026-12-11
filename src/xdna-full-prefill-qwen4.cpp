@@ -761,6 +761,16 @@ struct FullCfg {
     std::string elf_path;
     std::string cache_dir;
     std::string dump_dir;
+    // MoE diagnostics (off by default): 1 = per-bucket timing in the normal overlapped schedule,
+    // 2 = serialized (NPU wait right after start, CPU prep timed alone) to get un-overlapped costs.
+    int moe_trace = 0;
+    std::string moe_trace_file;
+    bool moe_route_uniform = false; // timing experiment only: balanced fake routing (garbage output)
+    // MoE host schedule: 0 = V16 (repack + W_dn copy in Phase B), 1 = GU->DN repack runs in Phase A (CPU slack)
+    int moe_sched = 1;
+    // MoE bucket planner: 0 = V16 tier ladder, 2 = split experts in full chunks + DP over tiers with the NPU cost model,
+    // 3 = planner 2 + launch order that hides the first bucket's prep (default)
+    int moe_plan = 3;
 };
 
 static const FullCfg & get_cfg() {
@@ -788,6 +798,21 @@ static const FullCfg & get_cfg() {
         }
         if (const char * v = std::getenv("LLAMA_XDNA_DUMP_DIR"); v && v[0] != '\0') {
             cfg.dump_dir = v;
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MOE_TRACE"); v && v[0] != '\0') {
+            cfg.moe_trace = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MOE_TRACE_FILE"); v && v[0] != '\0') {
+            cfg.moe_trace_file = v;
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MOE_ROUTE"); v && std::strcmp(v, "uniform") == 0) {
+            cfg.moe_route_uniform = true;
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MOE_SCHED"); v && v[0] != '\0') {
+            cfg.moe_sched = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MOE_PLAN"); v && v[0] != '\0') {
+            cfg.moe_plan = std::atoi(v);
         }
         const char * home = std::getenv("HOME");
         std::string hdir = home ? std::string(home) : std::string("/home/chihmin");
@@ -4621,6 +4646,26 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
         }
     }
 
+    const auto & mcfg = get_cfg();
+    int moe_sched = mcfg.moe_sched;
+    int moe_plan  = mcfg.moe_plan;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_MOE_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int a = 0, b = 0;
+            if (std::fscanf(cf, "%d %d", &a, &b) == 2) { moe_sched = a; moe_plan = b; }
+            std::fclose(cf);
+        }
+    }
+    if (mcfg.moe_route_uniform) {
+        // Timing experiment: perfectly balanced routing (every expert gets M*8/256 tokens).
+        for (int t = 0; t < M; ++t) {
+            for (int k = 0; k < TOP_K; ++k) {
+                top_ids[(size_t) t * TOP_K + k] = (int32_t) (((size_t) t * TOP_K + k) % N_EXP);
+                top_ws[(size_t) t * TOP_K + k]  = 1.0f / TOP_K;
+            }
+        }
+    }
+
     //   1c. (x_bfp_scratch was ALREADY populated directly inside FFN run_hc_mix Step 5 — ZERO redundant quant!)
 
     //   1d. 16-thread parallel counting-sort per-expert token lists & plan Stage C Dynamic Capacity Buckets!
@@ -4687,8 +4732,69 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
     }
     std::sort(pool.begin(), pool.end(), [](const ExpChunk & a, const ExpChunk & b) { return a.len > b.len; });
 
+    // Planner 2: tier table (must match the kernels in the merged ELF) + measured NPU cost per launch [ms].
+    struct TierDef { int NC, P, RP, idx; const char * gu; const char * dn; };
+    static const TierDef k_tiers[] = {
+        { 8, 8, 10, 0, "moe_gu_b8_rp10_p8",  "moe_dn_b8_rp10_p8"  },
+        { 16, 6, 10, 1, "moe_gu_b16_rp10_p6", "moe_dn_b16_rp10_p6" },
+        { 16, 4, 10, 2, "moe_gu_b16_rp10_p4", "moe_dn_b16_rp10_p4" },
+        { 32, 3, 10, 3, "moe_gu_b32_rp10_p3", "moe_dn_b32_rp10_p3" },
+        { 64, 2, 10, 4, "moe_gu_b64_rp10_p2", "moe_dn_b64_rp10_p2" },
+        { 32, 2, 10, 5, "moe_gu_b32_rp10_p2", "moe_dn_b32_rp10_p2" },
+        { 64, 1, 10, 6, "moe_gu_b64_rp10_p1", "moe_dn_b64_rp10_p1" },
+        { 64, 1, 4,  7, "moe_gu_b64_rp4",     "moe_dn_b64_rp4"     },
+        { 16, 1, 4,  8, "moe_gu_b16_rp4",     "moe_dn_b16_rp4"     },
+        { 64, 1, 2,  9, "moe_gu_b64_rp2",     "moe_dn_b64_rp2"     },
+    };
+    constexpr int N_TIER = (int) (sizeof(k_tiers) / sizeof(k_tiers[0]));
+    // NPU model fitted on silicon (GU + DN launch, incl. output invalidate): fixed + NC x max(compute, weight stream)
+    auto tier_cost = [](const TierDef & t) {
+        const double cap = (double) t.P * 32.0 * t.RP;
+        const double cgu = cap * 0.11416e-3, cdn = cap * 0.05479e-3;
+        const double gu  = 0.576 + t.NC * std::max(cgu, 0.0189 + 0.38 * cgu);
+        const double dn  = 0.548 + t.NC * std::max(cdn + 0.00375, 0.0094 + 0.43 * cdn);
+        const double inv = 0.0135 + 0.0387 + (double) t.NC * cap * (4.753e-6 + 1.0389e-5);
+        return gu + dn + inv;
+    };
+    std::vector<int> plan_tiers;  // planner 2/3 output: tier per bucket, in DP order
+    if (moe_plan >= 2) {
+        double tc[N_TIER];
+        for (int t = 0; t < N_TIER; ++t) tc[t] = tier_cost(k_tiers[t]);
+        double best_cost = 1e30;
+        std::vector<ExpChunk> best_pool;
+        for (const size_t X : { (size_t) 640, (size_t) 960, (size_t) 1920, (size_t) 2560 }) {
+            std::vector<ExpChunk> items;
+            items.reserve(600);
+            for (int e = 0; e < N_EXP; ++e) {
+                size_t n = exp_cnt[e], off = exp_off[e];
+                while (n > X) { items.push_back({ e, off, X }); off += X; n -= X; }
+                if (n > 0) items.push_back({ e, off, n });
+            }
+            std::stable_sort(items.begin(), items.end(), [](const ExpChunk & a, const ExpChunk & b) { return a.len > b.len; });
+            const int n_it = (int) items.size();
+            std::vector<double> f(n_it + 1, 1e30);
+            std::vector<int> ch(n_it + 1, -1);
+            f[n_it] = 0.0;
+            for (int i = n_it - 1; i >= 0; --i) {
+                for (int t = 0; t < N_TIER; ++t) {
+                    const size_t cap = (size_t) k_tiers[t].P * 32 * k_tiers[t].RP;
+                    if (items[i].len > cap) continue;
+                    const int j = std::min(n_it, i + k_tiers[t].NC);
+                    if (tc[t] + f[j] < f[i]) { f[i] = tc[t] + f[j]; ch[i] = t; }
+                }
+            }
+            if (n_it == 0 || f[0] >= best_cost) continue;
+            best_cost = f[0];
+            best_pool = std::move(items);
+            plan_tiers.clear();
+            for (int i = 0; i < n_it; i = std::min(n_it, i + k_tiers[ch[i]].NC)) plan_tiers.push_back(ch[i]);
+        }
+        pool = std::move(best_pool);
+    }
+
     struct MoeBucket {
         int NC, P_b, RP, cap;
+        int tier;
         KernelSlot * k_gu;
         KernelSlot * k_dn;
         int nj;
@@ -4707,7 +4813,7 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
         const int cap_b = P_b * 32 * RP_b;
         const int nj = (int) std::min<size_t>((size_t) NC_b, pool.size());
         MoeBucket mb{};
-        mb.NC = NC_b; mb.P_b = P_b; mb.RP = RP_b; mb.cap = cap_b;
+        mb.NC = NC_b; mb.P_b = P_b; mb.RP = RP_b; mb.cap = cap_b; mb.tier = tier_idx;
         mb.k_gu = &eng.kernels.at(kgu_nm);
         mb.k_dn = &eng.kernels.at(kdn_nm);
         mb.nj = nj;
@@ -4751,6 +4857,13 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
             std::sort(pool.begin(), pool.end(), [](const ExpChunk & a, const ExpChunk & b) { return a.len > b.len; });
         }
     };
+
+    if (moe_plan >= 2) {
+        for (const int t : plan_tiers) {
+            const auto & td = k_tiers[t];
+            emit_bucket(td.NC, td.P, td.RP, td.idx, td.gu, td.dn);
+        }
+    }
 
     // Tier 0: b8_rp10_p8 (cap=2560, 1x weight load per 2,560 tokens!)
     while (!pool.empty() && pool[0].len > 1920) {
@@ -4813,6 +4926,51 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
             if (pool.size() <= 16) emit_bucket(16, 1, 4, 8, "moe_gu_b16_rp4", "moe_dn_b16_rp4");
             else                   emit_bucket(64, 1, 2, 9, "moe_gu_b64_rp2", "moe_dn_b64_rp2");
         }
+    }
+
+    // Planner 3 = planner 2 + launch order. prep_gu(0) is exposed behind the short w8_shexp_dn and each
+    // GU launch hides the next bucket's prep, so start with the cheapest prep and ramp up for two steps;
+    // the rest keeps the DP order. Costs are the same fitted model as above (ms).
+    if (moe_plan == 3 && buckets.size() > 2) {
+        auto prep_ms = [](const MoeBucket & b) {
+            double useful = 0.0;
+            for (int j = 0; j < b.nj; ++j) useful += b.exp_lens[j];
+            const double slots = (double) b.NC * b.cap;
+            return 5.108e-6 * slots + 3.750e-5 * useful + 0.1223 + std::max(0.0, 0.01809 * b.nj - 0.0070);
+        };
+        auto gu_ms = [](const MoeBucket & b) {
+            const double c = b.cap * 0.11416e-3;
+            return 0.576 + b.NC * std::max(c, 0.0189 + 0.38 * c);
+        };
+        std::vector<int> rest;
+        for (int i = 0; i < (int) buckets.size(); ++i) rest.push_back(i);
+        std::vector<int> order;
+        auto take = [&](size_t pos) { order.push_back(rest[pos]); rest.erase(rest.begin() + pos); };
+        size_t first = 0;
+        for (size_t i = 1; i < rest.size(); ++i) {
+            if (prep_ms(buckets[rest[i]]) < prep_ms(buckets[rest[first]])) first = i;
+        }
+        take(first);
+        for (int step = 0; step < 2 && !rest.empty(); ++step) {
+            const double g = gu_ms(buckets[order.back()]);
+            int best = -1;
+            for (size_t i = 0; i < rest.size(); ++i) {
+                if (1.04 * prep_ms(buckets[rest[i]]) > g) continue;
+                if (best < 0 || gu_ms(buckets[rest[i]]) > gu_ms(buckets[rest[best]])) best = (int) i;
+            }
+            if (best < 0) {
+                best = 0;
+                for (size_t i = 1; i < rest.size(); ++i) {
+                    if (prep_ms(buckets[rest[i]]) < prep_ms(buckets[rest[best]])) best = (int) i;
+                }
+            }
+            take((size_t) best);
+        }
+        for (const int i : rest) order.push_back(i);
+        std::vector<MoeBucket> reordered;
+        reordered.reserve(buckets.size());
+        for (const int i : order) reordered.push_back(std::move(buckets[i]));
+        buckets.swap(reordered);
     }
 
     // Step 2: Wait NPU w8_shexp_gu -> 16-wide AVX-512 SwiGLU -> NT-pack w8_shexp_dn A BO -> Launch NPU w8_shexp_dn ASYNC!
@@ -4905,21 +5063,35 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
         gys[bi] = &eng.get_bo("moe_gy_" + std::to_string(bi), buckets[bi].gy_sz);
     }
 
+    // MoE diagnostics: per-bucket component times (all zero / unused when trace is off).
+    const int trace = mcfg.moe_trace;
+    struct BTrace {
+        double gather = 0, wcopy_gu = 0, gu_npu = 0, gu_wait = 0, gu_inv = 0;
+        double repack = 0, wcopy_dn = 0, dn_npu = 0, dn_wait = 0, dn_inv = 0, unpack = 0;
+    };
+    std::vector<BTrace> bt(trace ? buckets.size() : 0);
+
     auto prep_gu = [&](int bi) {
         const auto & mb = buckets[bi];
         auto & ga = (bi & 1) ? ga1 : ga0;
         auto & gw = (bi & 1) ? gw1 : gw0;
+        const double ta = trace ? now_ms() : 0.0;
         gather_moe_gu_nc(mb.tidx.data(), mb.exp_lens, eng.x_bfp_scratch.ptr, ga.ptr, M, mb.NC, mb.RP, mb.P_b, n_threads);
+        const double tb = trace ? now_ms() : 0.0;
         copy_bucket_w_gu_nt(mb.exps, mb.nj, mb.NC, lw, gw.ptr, n_threads);
+        if (trace) { bt[bi].gather = tb - ta; bt[bi].wcopy_gu = now_ms() - tb; }
     };
 
     auto prep_dn = [&](int bi) {
         const auto & mb = buckets[bi];
         auto & da = (bi & 1) ? da1 : da0;
         auto & dw = (bi & 1) ? dw1 : dw0;
+        const double ta = trace ? now_ms() : 0.0;
         repack_gu_bf16_to_dn_bfp_nc(reinterpret_cast<const uint16_t *>(gys[bi]->ptr), mb.exp_lens, da.ptr,
                                     mb.NC, mb.RP, mb.P_b, n_threads);
+        const double tb = trace ? now_ms() : 0.0;
         copy_bucket_w_dn_nt(mb.exps, mb.nj, mb.NC, lw, dw.ptr, n_threads);
+        if (trace) { bt[bi].repack = tb - ta; bt[bi].wcopy_dn = now_ms() - tb; }
     };
 
     if (n_b > 0) prep_gu(0);
@@ -4932,63 +5104,188 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
     uint8_t * moe_flat_u8 = eng.moe_y_flat.ptr;
     bool dn0_prepped = false;
 
-    // Step 3: Phase A — All MoE GU buckets (NPU(bi) || CPU prep_gu(bi+1) + prep_dn(0) behind bi=n_b-1!)
-    for (int bi = 0; bi < n_b; ++bi) {
-        const auto & mb = buckets[bi];
-        auto & ga = (bi & 1) ? ga1 : ga0;
-        auto & gw = (bi & 1) ? gw1 : gw0;
-        auto & rg = mb.k_gu->run;
-        rg.set_arg(0, ga.bo);
-        rg.set_arg(1, gw.bo);
-        rg.set_arg(2, gys[bi]->bo);
-        rg.start();
-        if (bi + 1 < n_b) {
-            prep_gu(bi + 1);
-        } else if (n_b > 1) {
-            // Overlap prep_dn(0) behind the final moe_gu(n_b-1)!
-            prep_dn(0);
-            dn0_prepped = true;
-        }
-        const double tw0 = now_ms();
-        if (rg.wait() != ERT_CMD_STATE_COMPLETED) return false;
-        invalidate_from_device(gys[bi]->ptr, mb.gy_sz, n_threads);
-        eng.stats.moe_gu_wait_ms += (now_ms() - tw0);
-    }
-    const double t2 = now_ms();
-    eng.stats.moe_gu_ms += (t2 - t1);
-
-    // Step 4: Phase B — All MoE DN buckets (NPU(bi) || Architecture Z 4 KiB NT-store unpack(bi-1) + prep_dn(bi+1), ZERO RMW!)
-    if (n_b > 0) {
-        if (!dn0_prepped) prep_dn(0);
+    double t2 = 0.0;
+    if (moe_sched == 1 && n_b > 0) {
+        // V17 schedule: the GU->DN repack of bucket bi-1 runs in Phase A behind NPU moe_gu(bi) (Phase A has
+        // ~2x CPU slack; Phase B was CPU-bound on unpack + repack + W_dn copy). Needs one DN-A BO per bucket.
+        std::vector<BoBuf *> das(n_b);
+        for (int bi = 0; bi < n_b; ++bi) das[bi] = &eng.get_bo("moe_da_" + std::to_string(bi), buckets[bi].da_sz);
+        auto repack_to = [&](int bi) {
+            const auto & mb = buckets[bi];
+            const double ta = trace ? now_ms() : 0.0;
+            repack_gu_bf16_to_dn_bfp_nc(reinterpret_cast<const uint16_t *>(gys[bi]->ptr), mb.exp_lens, das[bi]->ptr,
+                                        mb.NC, mb.RP, mb.P_b, n_threads);
+            if (trace) bt[bi].repack = now_ms() - ta;
+        };
+        auto wcopy_dn = [&](int bi) {
+            const auto & mb = buckets[bi];
+            auto & dw = (bi & 1) ? dw1 : dw0;
+            const double ta = trace ? now_ms() : 0.0;
+            copy_bucket_w_dn_nt(mb.exps, mb.nj, mb.NC, lw, dw.ptr, n_threads);
+            if (trace) bt[bi].wcopy_dn = now_ms() - ta;
+        };
+        // Phase A: NPU gu(bi) || CPU prep_gu(bi+1) + repack(bi-1) (+ W_dn copy of bucket 0 on the last step)
         for (int bi = 0; bi < n_b; ++bi) {
             const auto & mb = buckets[bi];
-            auto & da = (bi & 1) ? da1 : da0;
+            auto & ga = (bi & 1) ? ga1 : ga0;
+            auto & gw = (bi & 1) ? gw1 : gw0;
+            auto & rg = mb.k_gu->run;
+            rg.set_arg(0, ga.bo);
+            rg.set_arg(1, gw.bo);
+            rg.set_arg(2, gys[bi]->bo);
+            rg.start();
+            const double ts = now_ms();
+            if (bi + 1 < n_b) prep_gu(bi + 1);
+            if (bi >= 1) repack_to(bi - 1);
+            if (bi == n_b - 1) wcopy_dn(0);
+            const double tw0 = now_ms();
+            if (rg.wait() != ERT_CMD_STATE_COMPLETED) return false;
+            const double tw1 = now_ms();
+            invalidate_from_device(gys[bi]->ptr, mb.gy_sz, n_threads);
+            eng.stats.moe_gu_wait_ms += (now_ms() - tw0);
+            if (trace) {
+                bt[bi].gu_npu  = tw1 - ts;
+                bt[bi].gu_wait = tw1 - tw0;
+                bt[bi].gu_inv  = now_ms() - tw1;
+            }
+        }
+        if (n_b == 1) repack_to(0);
+        t2 = now_ms();
+        eng.stats.moe_gu_ms += (t2 - t1);
+
+        // Phase B: NPU dn(bi) || CPU unpack(bi-1) + W_dn copy(bi+1) (+ the last bucket's repack on bi=0)
+        for (int bi = 0; bi < n_b; ++bi) {
+            const auto & mb = buckets[bi];
             auto & dw = (bi & 1) ? dw1 : dw0;
             auto & dy = (bi & 1) ? dy1 : dy0;
             auto & rd = mb.k_dn->run;
-            rd.set_arg(0, da.bo);
+            rd.set_arg(0, das[bi]->bo);
             rd.set_arg(1, dw.bo);
             rd.set_arg(2, dy.bo);
             rd.start();
+            const double ts = now_ms();
+            if (bi == 0 && n_b > 1) repack_to(n_b - 1);
             if (bi > 0) {
                 const auto & prv = buckets[bi - 1];
                 auto & prv_dy = ((bi - 1) & 1) ? dy1 : dy0;
+                const double tu = trace ? now_ms() : 0.0;
                 unpack_moe_dn_to_flat(prv_dy.ptr, prv.tslots.data(), prv.exp_lens,
                                       prv.nj, moe_flat_u8, prv.NC, prv.RP, prv.P_b, n_threads);
+                if (trace) bt[bi - 1].unpack = now_ms() - tu;
             }
-            if (bi + 1 < n_b) {
-                prep_dn(bi + 1);
-            }
+            if (bi + 1 < n_b) wcopy_dn(bi + 1);
             const double tw0 = now_ms();
             if (rd.wait() != ERT_CMD_STATE_COMPLETED) return false;
+            const double tw1 = now_ms();
             invalidate_from_device(dy.ptr, mb.dy_sz, n_threads);
             eng.stats.moe_dn_wait_ms += (now_ms() - tw0);
+            if (trace) {
+                bt[bi].dn_npu  = tw1 - ts;
+                bt[bi].dn_wait = tw1 - tw0;
+                bt[bi].dn_inv  = now_ms() - tw1;
+            }
         }
-        // Unpack the tiny final tail bucket!
         const auto & lst = buckets[n_b - 1];
         auto & lst_dy = ((n_b - 1) & 1) ? dy1 : dy0;
+        const double tu = trace ? now_ms() : 0.0;
         unpack_moe_dn_to_flat(lst_dy.ptr, lst.tslots.data(), lst.exp_lens,
                               lst.nj, moe_flat_u8, lst.NC, lst.RP, lst.P_b, n_threads);
+        if (trace) bt[n_b - 1].unpack = now_ms() - tu;
+    } else {
+        // Step 3: Phase A — All MoE GU buckets (NPU(bi) || CPU prep_gu(bi+1) + prep_dn(0) behind bi=n_b-1!)
+        for (int bi = 0; bi < n_b; ++bi) {
+            const auto & mb = buckets[bi];
+            auto & ga = (bi & 1) ? ga1 : ga0;
+            auto & gw = (bi & 1) ? gw1 : gw0;
+            auto & rg = mb.k_gu->run;
+            rg.set_arg(0, ga.bo);
+            rg.set_arg(1, gw.bo);
+            rg.set_arg(2, gys[bi]->bo);
+            rg.start();
+            const double ts = now_ms();
+            if (trace == 2) {
+                if (rg.wait() != ERT_CMD_STATE_COMPLETED) return false;
+                const double tw1 = now_ms();
+                invalidate_from_device(gys[bi]->ptr, mb.gy_sz, n_threads);
+                bt[bi].gu_npu = tw1 - ts;
+                bt[bi].gu_inv = now_ms() - tw1;
+            }
+            if (bi + 1 < n_b) {
+                prep_gu(bi + 1);
+            } else if (n_b > 1) {
+                // Overlap prep_dn(0) behind the final moe_gu(n_b-1)!
+                prep_dn(0);
+                dn0_prepped = true;
+            }
+            if (trace != 2) {
+                const double tw0 = now_ms();
+                if (rg.wait() != ERT_CMD_STATE_COMPLETED) return false;
+                const double tw1 = now_ms();
+                invalidate_from_device(gys[bi]->ptr, mb.gy_sz, n_threads);
+                eng.stats.moe_gu_wait_ms += (now_ms() - tw0);
+                if (trace) {
+                    bt[bi].gu_npu  = tw1 - ts; // exact if gu_wait > 0, else an upper bound
+                    bt[bi].gu_wait = tw1 - tw0;
+                    bt[bi].gu_inv  = now_ms() - tw1;
+                }
+            }
+        }
+        t2 = now_ms();
+        eng.stats.moe_gu_ms += (t2 - t1);
+
+        // Step 4: Phase B — All MoE DN buckets (NPU(bi) || Architecture Z 4 KiB NT-store unpack(bi-1) + prep_dn(bi+1), ZERO RMW!)
+        if (n_b > 0) {
+            if (!dn0_prepped) prep_dn(0);
+            for (int bi = 0; bi < n_b; ++bi) {
+                const auto & mb = buckets[bi];
+                auto & da = (bi & 1) ? da1 : da0;
+                auto & dw = (bi & 1) ? dw1 : dw0;
+                auto & dy = (bi & 1) ? dy1 : dy0;
+                auto & rd = mb.k_dn->run;
+                rd.set_arg(0, da.bo);
+                rd.set_arg(1, dw.bo);
+                rd.set_arg(2, dy.bo);
+                rd.start();
+                const double ts = now_ms();
+                if (trace == 2) {
+                    if (rd.wait() != ERT_CMD_STATE_COMPLETED) return false;
+                    const double tw1 = now_ms();
+                    invalidate_from_device(dy.ptr, mb.dy_sz, n_threads);
+                    bt[bi].dn_npu = tw1 - ts;
+                    bt[bi].dn_inv = now_ms() - tw1;
+                }
+                if (bi > 0) {
+                    const auto & prv = buckets[bi - 1];
+                    auto & prv_dy = ((bi - 1) & 1) ? dy1 : dy0;
+                    const double tu = trace ? now_ms() : 0.0;
+                    unpack_moe_dn_to_flat(prv_dy.ptr, prv.tslots.data(), prv.exp_lens,
+                                          prv.nj, moe_flat_u8, prv.NC, prv.RP, prv.P_b, n_threads);
+                    if (trace) bt[bi - 1].unpack = now_ms() - tu;
+                }
+                if (bi + 1 < n_b) {
+                    prep_dn(bi + 1);
+                }
+                if (trace != 2) {
+                    const double tw0 = now_ms();
+                    if (rd.wait() != ERT_CMD_STATE_COMPLETED) return false;
+                    const double tw1 = now_ms();
+                    invalidate_from_device(dy.ptr, mb.dy_sz, n_threads);
+                    eng.stats.moe_dn_wait_ms += (now_ms() - tw0);
+                    if (trace) {
+                        bt[bi].dn_npu  = tw1 - ts;
+                        bt[bi].dn_wait = tw1 - tw0;
+                        bt[bi].dn_inv  = now_ms() - tw1;
+                    }
+                }
+            }
+            // Unpack the tiny final tail bucket!
+            const auto & lst = buckets[n_b - 1];
+            auto & lst_dy = ((n_b - 1) & 1) ? dy1 : dy0;
+            const double tu = trace ? now_ms() : 0.0;
+            unpack_moe_dn_to_flat(lst_dy.ptr, lst.tslots.data(), lst.exp_lens,
+                                  lst.nj, moe_flat_u8, lst.NC, lst.RP, lst.P_b, n_threads);
+            if (trace) bt[n_b - 1].unpack = now_ms() - tu;
+        }
     }
 
     // Step 5: Either defer sequential Architecture Z combine into next layer's Attn hc_prep, or flush now!
@@ -5002,6 +5299,48 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
     const double t4 = now_ms();
     eng.stats.moe_dn_ms      += (t3 - t2);
     eng.stats.moe_combine_ms += (t4 - t3);
+
+    if (trace && !mcfg.moe_trace_file.empty()) {
+        static int ffn_call = 0;
+        const int layer = ffn_call % N_LAYER;
+        const int pass  = ffn_call / N_LAYER;
+        ++ffn_call;
+        uint64_t yhash = 0;
+        {
+            const uint64_t * y64 = reinterpret_cast<const uint64_t *>(moe_flat_u8);
+            const int64_t n_rows = (int64_t) M * TOP_K;  // one 4 KiB BF16 row (2048 x 2 B) per token slot
+            #pragma omp parallel for num_threads(n_threads) reduction(^:yhash) schedule(static)
+            for (int64_t r = 0; r < n_rows; ++r) {
+                const uint64_t * line = y64 + (size_t) r * 512 + (size_t) (r % 64) * 8;
+                uint64_t h = 1469598103934665603ULL ^ (uint64_t) r;
+                for (int q = 0; q < 8; ++q) h = (h ^ line[q]) * 1099511628211ULL;
+                h ^= h >> 31; h *= 0x9e3779b97f4a7c15ULL; h ^= h >> 29;
+                yhash ^= h;
+            }
+        }
+        if (FILE * f = std::fopen(mcfg.moe_trace_file.c_str(), "a")) {
+            std::fprintf(f, "{\"pass\":%d,\"layer\":%d,\"M\":%d,\"mode\":%d,\"uniform\":%d,\"sched\":%d,\"plan\":%d,"
+                            "\"yhash\":\"%016llx\",\"shexp_rtr_ms\":%.3f,\"gu_phase_ms\":%.3f,\"dn_phase_ms\":%.3f,\"cnt\":[",
+                         pass, layer, M, trace, mcfg.moe_route_uniform ? 1 : 0, moe_sched, moe_plan,
+                         (unsigned long long) yhash, t1 - t0, t2 - t1, t3 - t2);
+            for (int e = 0; e < N_EXP; ++e) std::fprintf(f, "%s%u", e ? "," : "", exp_cnt[e]);
+            std::fprintf(f, "],\"buckets\":[");
+            for (int bi = 0; bi < n_b; ++bi) {
+                const auto & mb = buckets[bi];
+                long useful = 0;
+                for (int j = 0; j < mb.nj; ++j) useful += mb.exp_lens[j];
+                const auto & b = bt[bi];
+                std::fprintf(f, "%s{\"tier\":%d,\"NC\":%d,\"P\":%d,\"RP\":%d,\"cap\":%d,\"nj\":%d,\"useful\":%ld,"
+                                "\"gather\":%.3f,\"wcopy_gu\":%.3f,\"gu_npu\":%.3f,\"gu_wait\":%.3f,\"gu_inv\":%.3f,"
+                                "\"repack\":%.3f,\"wcopy_dn\":%.3f,\"dn_npu\":%.3f,\"dn_wait\":%.3f,\"dn_inv\":%.3f,\"unpack\":%.3f}",
+                             bi ? "," : "", mb.tier, mb.NC, mb.P_b, mb.RP, mb.cap, mb.nj, useful,
+                             b.gather, b.wcopy_gu, b.gu_npu, b.gu_wait, b.gu_inv,
+                             b.repack, b.wcopy_dn, b.dn_npu, b.dn_wait, b.dn_inv, b.unpack);
+            }
+            std::fprintf(f, "]}\n");
+            std::fclose(f);
+        }
+    }
     return true;
 }
 
