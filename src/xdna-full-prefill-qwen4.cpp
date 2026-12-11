@@ -780,6 +780,8 @@ struct FullCfg {
     // 3 = planner 2 + launch order that hides the first bucket's prep (default)
     int moe_plan = 3;
     // HC step: 0 = one run over all tokens, 1 = 3 token chunks on the P = 32 kernels, the CPU steps of one chunk overlap the NPU runs of another (P = 84 calls with more than 64 passes; same results as 0). LLAMA_XDNA_HC_PIPE=0 turns it off.
+    // 2 / 3 (V18 ELF, P = 84 calls): the gated mean (post step) runs on the NPU, fused into hc_up (hc_upgm, writes the
+    // next op's dense A); 2 = one run over all tokens, 3 = 28-pass chunks with the CPU steps overlapping the NPU runs.
     int hc_pipe = 1;
     // MoE DN rows staged for the combine: 0 = BF16 (4,096 B per row), 1 = the NPU BFP16 blocks (2,304 B per row).
     // Both hold the same values (BFP16 -> BF16 is exact), so the combine results are the same. LLAMA_XDNA_MOE_FLAT_BFP=0 turns it off.
@@ -885,6 +887,8 @@ struct LayerWeights {
     xrt::bo w_hc_attn_up;
     xrt::bo w_hc_ffn_down;
     xrt::bo w_hc_ffn_up;
+    xrt::bo w_hc_attn_upgm; // hc_upgm (V18 ELF only): W_up rows permuted, * 0.5, KB=32 CH=1
+    xrt::bo w_hc_ffn_upgm;
     xrt::bo w_out2k;
     xrt::bo w_shexp_gu;
     xrt::bo w_shexp_dn;
@@ -1201,6 +1205,7 @@ struct FullEngine {
     std::unique_ptr<ModelWeightPack>            weights;
     FullStats stats;
     int hc_pipe_zero_m = -1; // M for which the padded tiles of the HC chunk A buffers hold zeros
+    int hc_upgm_zero_m = -1; // same for the 28-pass chunk buffers of HC mode 3
     int hc_pipe_cur    = 0;  // HC mode of the current call (cfg.hc_pipe or LLAMA_XDNA_HC_CTL)
     bool moe_flat_bfp_cur = false; // moe_y_flat row format of the current call (cfg.moe_flat_bfp or LLAMA_XDNA_HC_CTL)
 
@@ -1427,6 +1432,34 @@ struct FullEngine {
             };
             lw.w_hc_attn_up = pack_simple_w8(ml.hc_attn_up, 8, 4, 4, 32);
             lw.w_hc_ffn_up  = pack_simple_w8(ml.hc_ffn_up,  8, 4, 4, 32);
+            // hc_upgm: column c, W tile t = dblk * 4 + s holds W_up rows s * 2048 + 256 c + 32 dblk + [0, 32), so the 4 tiles
+            // of each 32-dim output block reach the post core back to back; * 0.5 (exact) makes the GEMM give gate / 2.
+            if (kernels.count("hc_upgm_p84")) {
+                auto pack_upgm = [&](const ggml_tensor * t) -> xrt::bo {
+                    std::string ck = "w8_" + sanitize_fn(t->name) + "_t" + std::to_string((int) t->type) + "_upgm";
+                    const size_t bo_bytes = (size_t) NCOL * 32 * 8448;
+                    return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
+                        std::vector<float> mat;
+                        download_tensor_f32(t, mat); // [8192 rows, 256]
+                        GGML_ASSERT(t->ne[0] == HC_LR && t->ne[1] == HC_DIM);
+                        std::vector<float> perm((size_t) HC_DIM * HC_LR);
+                        for (int c = 0; c < 8; ++c) {
+                            for (int db = 0; db < 8; ++db) {
+                                for (int s = 0; s < 4; ++s) {
+                                    for (int i = 0; i < 32; ++i) {
+                                        const size_t np = (size_t) ((c * 32 + db * 4 + s) * 32 + i);
+                                        const size_t n  = (size_t) (s * D_MODEL + c * 256 + db * 32 + i);
+                                        for (int k = 0; k < HC_LR; ++k) perm[np * HC_LR + k] = 0.5f * mat[n * HC_LR + k];
+                                    }
+                                }
+                            }
+                        }
+                        pack_dense_w8_slice_f32rows(perm.data(), HC_DIM, HC_DIM, 0, HC_LR, 32, 1, dst, 32, 0, cfg.n_threads);
+                    });
+                };
+                lw.w_hc_attn_upgm = pack_upgm(ml.hc_attn_up);
+                lw.w_hc_ffn_upgm  = pack_upgm(ml.hc_ffn_up);
+            }
             lw.w_shexp_dn   = pack_simple_w8(ml.ffn_down_shexp, 16, 4, 1, 32);
 
             // Fused shexp Gate+Up (reuses existing cache key: w8_<up>_<gate>_t<type>_b0.bin!)
@@ -1662,6 +1695,15 @@ struct FullEngine {
                     pre_bo("hcp_dy" + std::to_string(k), sd[2]);
                     pre_bo("hcp_ua" + std::to_string(k), su[0]);
                     pre_bo("hcp_uy" + std::to_string(k), su[2]);
+                }
+            }
+            if (cfg.hc_pipe == 3 && ps == "_p84" && kernels.count("w8_hc_down2_p28") && kernels.count("hc_upgm_p28_o0")) {
+                const auto & sd = kernels.at("w8_hc_down2_p28").bo_sizes;
+                const auto & su = kernels.at("hc_upgm_p28_o0").bo_sizes;
+                for (int k = 0; k < 3; ++k) pre_bo("hcq_a" + std::to_string(k), sd[0]);
+                for (int k = 0; k < 2; ++k) {
+                    pre_bo("hcq_dy" + std::to_string(k), sd[2]);
+                    pre_bo("hcq_ua" + std::to_string(k), su[0]);
                 }
             }
             if (kernels.count("w8_gdn_qkv" + ps)) pre_bo("dense_y_big", kernels.at("w8_gdn_qkv" + ps).bo_sizes[2]);
@@ -2244,6 +2286,8 @@ struct HcChunk {
     uint8_t * hcd_y = nullptr; // w8_hc_down Y: split-K partials of lo | inject
     uint8_t * hcu_a = nullptr; // w8_hc_up A: BFP16 silu(lo)
     uint8_t * hcu_y = nullptr; // w8_hc_up Y: gates
+    bool      slay  = false;   // hcd_a in the HC layout [c][pc][rcore][rp][s][tile] (w8_hc_down2 / hc_upgm)
+    bool      up32  = false;   // hcu_a as one KB=32 copy [pc][rcore][rp][tile] (hc_upgm)
 };
 
 static constexpr size_t HC_TILE_B    = (size_t) 32 * 16 * 9; // 4,608 B
@@ -2277,14 +2321,18 @@ static void hc_step_prep(FullEngine & eng, int M, int P, float eps, const std::v
             const int rp    = ti & 3;
             const int m_base = p * 256 + rcore * 64 + rp * 16;
             const size_t off_in_col = ((size_t) pl * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
+            const size_t off_slay   = (((size_t) pl * 4 + rcore) * 4 + rp) * 4 * tile_bytes;
+            auto xn_dst = [&](int s, int c) -> uint8_t * {
+                return ch.slay ? (hcd_a + (size_t) c * 4 * col_stride + off_slay + (size_t) s * tile_bytes)
+                               : (hcd_a + (size_t) s * stream_bytes + (size_t) c * col_stride + off_in_col);
+            };
             alignas(64) uint8_t tile[4608];
 
             if (m_base >= M) {
                 if (zero_pad) {
                     for (int s = 0; s < 4; ++s) {
-                        uint8_t * s_base = hcd_a + (size_t) s * stream_bytes;
                         for (int c = 0; c < 8; ++c) {
-                            stream_zero_64(s_base + (size_t) c * col_stride + off_in_col, tile_bytes);
+                            stream_zero_64(xn_dst(s, c), tile_bytes);
                         }
                     }
                 }
@@ -2401,7 +2449,6 @@ static void hc_step_prep(FullEngine & eng, int M, int P, float eps, const std::v
                         rms_norm_row_fp16(res_hc_base + (size_t) t * HC_DIM + s * D_MODEL, ws, xn_blk[r], D_MODEL, eps);
                     }
                 }
-                uint8_t * s_base = hcd_a + (size_t) s * stream_bytes;
                 for (int c = 0; c < 8; ++c) {
                     if (r_lim < 16) std::memset(tile, 0, tile_bytes);
                     const int c_off = c * 256;
@@ -2414,7 +2461,7 @@ static void hc_step_prep(FullEngine & eng, int M, int P, float eps, const std::v
                             quant_f32_block8(_mm512_extractf32x8_ps(v16, 1), dr + (size_t) (kb + 1) * 144);
                         }
                     }
-                    stream_copy_64(s_base + (size_t) c * col_stride + off_in_col, tile, tile_bytes);
+                    stream_copy_64(xn_dst(s, c), tile, tile_bytes);
                 }
             }
         }
@@ -2442,8 +2489,13 @@ static void hc_step_mid(FullEngine & eng, int M, const HcChunk & ch, int ti0, in
             const int rp    = ti & 3;
             const int m_base = p * 256 + rcore * 64 + rp * 16;
             const size_t off_in_col = ((size_t) pl * 4 + rcore) * up_a_obj + (size_t) rp * up_tile_b;
+            const size_t off_up32   = (((size_t) pl * 4 + rcore) * 4 + rp) * HC_TILE_B;
 
             if (m_base >= M) {
+                if (ch.up32) {
+                    stream_zero_64(hcu_a + off_up32, HC_TILE_B);
+                    continue;
+                }
                 for (int c = 0; c < 8; ++c) {
                     stream_zero_64(hcu_a + (size_t) c * up_cstride + off_in_col, up_tile_b);
                 }
@@ -2483,6 +2535,18 @@ static void hc_step_mid(FullEngine & eng, int M, const HcChunk & ch, int ti0, in
                 }
             }
 
+            if (ch.up32) {
+                alignas(64) uint8_t tile32[4608];
+                if (r_lim < 16) std::memset(tile32, 0, HC_TILE_B);
+                for (int kb = 0; kb < 32; ++kb) {
+                    uint8_t * dk = tile32 + (size_t) kb * 144;
+                    for (int r = 0; r < r_lim; ++r) {
+                        quant_f32_block8(_mm256_loadu_ps(lo_blk[r] + kb * 8), dk + r * 9);
+                    }
+                }
+                stream_copy_64(hcu_a + off_up32, tile32, HC_TILE_B);
+                continue;
+            }
             alignas(64) uint8_t tile[1152];
             for (int c = 0; c < 4; ++c) {
                 if (r_lim < 16) std::memset(tile, 0, up_tile_b);
@@ -2659,13 +2723,37 @@ static bool run_hc_mix_pipe(FullEngine & eng, int M, int P, float eps,
                             uint8_t cur_flags,
                             int n_threads);
 
+static bool run_hc_mix_upgm(FullEngine & eng, int M, int P, float eps,
+                            const std::vector<float> & w_norm,
+                            xrt::bo & w_down, xrt::bo & w_upgm,
+                            BoBuf & bo_cur_dense_a,
+                            const PendingCombine & comb,
+                            uint8_t cur_flags,
+                            int n_threads);
+
+static bool run_hc_mix_upgm_pipe(FullEngine & eng, int M, int P, float eps,
+                                 const std::vector<float> & w_norm,
+                                 xrt::bo & w_down, xrt::bo & w_upgm,
+                                 BoBuf & bo_cur_dense_a,
+                                 const PendingCombine & comb,
+                                 uint8_t cur_flags,
+                                 int n_threads);
+
 static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
                        const std::vector<float> & w_norm,
-                       xrt::bo & w_down, xrt::bo & w_up,
+                       xrt::bo & w_down, xrt::bo & w_up, xrt::bo & w_upgm,
                        BoBuf & bo_cur_dense_a,
                        const PendingCombine & comb,
                        uint8_t cur_flags,
                        int n_threads) {
+    // HC modes 2 / 3: post step on the NPU (V18 ELF kernels; P = 84 calls only)
+    if (P == 84 && eng.hc_pipe_cur >= 2 && eng.kernels.count("hc_upgm_p84") && eng.kernels.count("w8_hc_down2_p84")) {
+        if (eng.hc_pipe_cur == 3 && eng.kernels.count("w8_hc_down2_p28") && eng.kernels.count("hc_upgm_p28_o0") &&
+            eng.kernels.count("hc_upgm_p28_o28") && eng.kernels.count("hc_upgm_p28_o56")) {
+            return run_hc_mix_upgm_pipe(eng, M, P, eps, w_norm, w_down, w_upgm, bo_cur_dense_a, comb, cur_flags, n_threads);
+        }
+        return run_hc_mix_upgm(eng, M, P, eps, w_norm, w_down, w_upgm, bo_cur_dense_a, comb, cur_flags, n_threads);
+    }
     // 3-chunk schedule only (more than 64 passes): the 2-chunk variant (8,193..16,384 tokens) is not verified yet
     if (P == 84 && eng.hc_pipe_cur && (M + 255) / 256 > 64 &&
         eng.kernels.count("w8_hc_down_p32") && eng.kernels.count("w8_hc_up_p32")) {
@@ -2857,6 +2945,293 @@ static bool run_hc_mix_pipe(FullEngine & eng, int M, int P, float eps,
         eng.stats.hc_post_ms += now_ms() - t;
     }
     eng.hc_pipe_zero_m = M;
+    return true;
+}
+
+// HC step 5 when the post step ran on the NPU (hc_upgm wrote the BFP16 dense A of the next op): the BF16 copy
+// (router / GDN beta-g / shexp gate) and the token-major BFP16 copy (MoE gather) of tiles [ti0, ti1) of cur_a
+// (tile ti = pass * 16 + rcore * 4 + rp), decoded from the NPU BFP16 blocks. The caller invalidates cur_a first.
+static void hc_derive_cur(FullEngine & eng, int M, int P, const uint8_t * cur_a, uint8_t cur_flags,
+                          int ti0, int ti1, int n_threads) {
+    const size_t cur_cstride = (size_t) P * 4 * HC_A_OBJ;
+    const bool need_bf16 = (cur_flags & CUR_NEED_BF16) != 0;
+    const bool need_xmoe = (cur_flags & CUR_NEED_XMOE) != 0;
+    static constexpr size_t TOK_COL_BYTES = 32 * 9;
+    #pragma omp parallel num_threads(n_threads)
+    {
+        #pragma omp for schedule(static)
+        for (int ti = ti0; ti < ti1; ++ti) {
+            const int p     = ti >> 4;
+            const int rcore = (ti >> 2) & 3;
+            const int rp    = ti & 3;
+            const int m_base = p * 256 + rcore * 64 + rp * 16;
+            if (m_base >= M) continue;
+            const int r_lim = std::min(16, M - m_base);
+            const size_t cur_off = ((size_t) p * 4 + rcore) * HC_A_OBJ + (size_t) rp * HC_TILE_B;
+            for (int c = 0; c < 8; ++c) {
+                const uint8_t * tile = cur_a + (size_t) c * cur_cstride + cur_off;
+                uint8_t * xm_c = need_xmoe ? (eng.x_bfp_scratch.ptr + (size_t) c * M * TOK_COL_BYTES) : nullptr;
+                for (int r = 0; r < r_lim; ++r) {
+                    const int t = m_base + r;
+                    const uint8_t * tr = tile + (size_t) r * 9;
+                    if (need_xmoe) {
+                        uint8_t * xd = xm_c + (size_t) t * TOK_COL_BYTES;
+                        for (int kb = 0; kb < 32; ++kb) copy9(xd + kb * 9, tr + (size_t) kb * 144);
+                    }
+                    if (need_bf16) {
+                        uint16_t * bd = eng.cur_bf16.data() + (size_t) t * D_MODEL + c * 256;
+                        for (int kb = 0; kb < 32; kb += 4) {
+                            const __m512 a0 = decode_bfp8_16(tr + (size_t) (kb + 0) * 144, tr + (size_t) (kb + 1) * 144);
+                            const __m512 a1 = decode_bfp8_16(tr + (size_t) (kb + 2) * 144, tr + (size_t) (kb + 3) * 144);
+#ifdef __AVX512BF16__
+                            _mm512_storeu_si512((__m512i *) (bd + kb * 8), (__m512i) _mm512_cvtne2ps_pbh(a1, a0));
+#else
+                            alignas(64) float tmp32[32];
+                            _mm512_store_ps(tmp32, a0);
+                            _mm512_store_ps(tmp32 + 16, a1);
+                            f32_to_bf16_row(tmp32, bd + kb * 8, 32);
+#endif
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Invalidate passes [p0, p0 + np) of the 8 columns of a P-pass dense A buffer (written by the NPU, read by the CPU next).
+static void invalidate_cur_passes(uint8_t * cur_a, int P, int p0, int np, int n_threads) {
+    const size_t pass_b  = (size_t) 4 * HC_A_OBJ;
+    const size_t cstride = (size_t) P * pass_b;
+    const size_t n_ln    = (size_t) np * pass_b / 64;
+    #pragma omp parallel num_threads(n_threads)
+    {
+        #pragma omp for collapse(2) schedule(static)
+        for (int c = 0; c < 8; ++c) {
+            for (size_t ln = 0; ln < n_ln; ++ln) {
+                _mm_clflushopt(cur_a + (size_t) c * cstride + (size_t) p0 * pass_b + ln * 64);
+            }
+        }
+        _mm_sfence();
+    }
+}
+
+// HC mode 2: prep -> NPU w8_hc_down2 -> mid -> NPU hc_upgm (up + gated mean, writes the next op's dense A) -> derive.
+static bool run_hc_mix_upgm(FullEngine & eng, int M, int P, float eps,
+                            const std::vector<float> & w_norm,
+                            xrt::bo & w_down, xrt::bo & w_upgm,
+                            BoBuf & bo_cur_dense_a,
+                            const PendingCombine & comb,
+                            uint8_t cur_flags,
+                            int n_threads) {
+    const double t0 = now_ms();
+    auto & k_dn = eng.kernels.at("w8_hc_down2_p84");
+    auto & k_up = eng.kernels.at("hc_upgm_p84");
+    auto & bo_hcd_a = eng.get_bo("shared_198a", k_dn.bo_sizes[0]);
+    auto & bo_hcd_y = eng.get_bo("hcd_y",       k_dn.bo_sizes[2]);
+    auto & bo_hcu_a = eng.get_bo("hcu_a",       k_up.bo_sizes[0]);
+    GGML_ASSERT(bo_cur_dense_a.sz >= k_up.bo_sizes[3]);
+
+    HcChunk ch;
+    ch.p0    = 0;
+    ch.pc    = P;
+    ch.hcd_a = bo_hcd_a.ptr;
+    ch.hcd_y = bo_hcd_y.ptr;
+    ch.hcu_a = bo_hcu_a.ptr;
+    ch.slay  = true;
+    ch.up32  = true;
+    const int n_tiles = P * 16;
+
+    hc_step_prep(eng, M, P, eps, w_norm, comb, ch, 0, n_tiles, true, n_threads);
+    const double t1 = now_ms();
+    eng.stats.hc_prep_ms += (t1 - t0);
+
+    k_dn.run.set_arg(0, bo_hcd_a.bo);
+    k_dn.run.set_arg(1, w_down);
+    k_dn.run.set_arg(2, bo_hcd_y.bo);
+    k_dn.run.start();
+    if (k_dn.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    invalidate_from_device(bo_hcd_y.ptr, k_dn.bo_sizes[2], n_threads);
+    const double t2 = now_ms();
+    eng.stats.hc_npu_dn_ms += (t2 - t1);
+
+    hc_step_mid(eng, M, ch, 0, n_tiles, n_threads);
+    const double t3 = now_ms();
+    eng.stats.hc_mid_ms += (t3 - t2);
+
+    k_up.run.set_arg(0, bo_hcu_a.bo);
+    k_up.run.set_arg(1, w_upgm);
+    k_up.run.set_arg(2, bo_hcd_a.bo);
+    k_up.run.set_arg(3, bo_cur_dense_a.bo);
+    k_up.run.start();
+    if (k_up.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    const double t4 = now_ms();
+    eng.stats.hc_npu_up_ms += (t4 - t3);
+
+    if (cur_flags) {
+        const int n_pass = (M + 255) / 256;
+        invalidate_cur_passes(bo_cur_dense_a.ptr, P, 0, n_pass, n_threads);
+        hc_derive_cur(eng, M, P, bo_cur_dense_a.ptr, cur_flags, 0, (M + 15) / 16, n_threads);
+    }
+    eng.stats.hc_post_ms += (now_ms() - t4);
+    return true;
+}
+
+// HC mode 3: mode 2 on 28-pass chunks (84 = 3 x 28; each hc_upgm_p28_o<p0> writes passes [p0, p0 + 28) of the 84-pass
+// dense A). One NPU run in flight, in the order dn0 up0 dn1 up1 dn2 up2. The CPU runs prep in pieces and polls the NPU
+// between pieces: mid(k) as soon as dn(k) is done (it gates up(k)), then prep, then derive(k) once up(k) is done.
+static bool run_hc_mix_upgm_pipe(FullEngine & eng, int M, int P, float eps,
+                                 const std::vector<float> & w_norm,
+                                 xrt::bo & w_down, xrt::bo & w_upgm,
+                                 BoBuf & bo_cur_dense_a,
+                                 const PendingCombine & comb,
+                                 uint8_t cur_flags,
+                                 int n_threads) {
+    constexpr int PC = 28;
+    constexpr int T_CH = PC * 16;
+    constexpr int N_SUB = 8;
+    auto & k_dn = eng.kernels.at("w8_hc_down2_p28");
+    KernelSlot * k_up[3] = { &eng.kernels.at("hc_upgm_p28_o0"), &eng.kernels.at("hc_upgm_p28_o28"),
+                             &eng.kernels.at("hc_upgm_p28_o56") };
+    const int n_pass = (M + 255) / 256;
+    const int n_ch   = (n_pass + PC - 1) / PC;
+    GGML_ASSERT(P == 84 && n_ch >= 1 && n_ch <= 3);
+    GGML_ASSERT(bo_cur_dense_a.sz >= k_up[0]->bo_sizes[3]);
+
+    BoBuf * a_bo[3];
+    BoBuf * dy_bo[2];
+    BoBuf * ua_bo[2];
+    for (int k = 0; k < 3; ++k) a_bo[k] = &eng.get_bo("hcq_a" + std::to_string(k), k_dn.bo_sizes[0]);
+    for (int k = 0; k < 2; ++k) {
+        dy_bo[k] = &eng.get_bo("hcq_dy" + std::to_string(k), k_dn.bo_sizes[2]);
+        ua_bo[k] = &eng.get_bo("hcq_ua" + std::to_string(k), k_up[0]->bo_sizes[0]);
+    }
+    HcChunk ch[3];
+    int vt[3] = { 0, 0, 0 };
+    int vp[3] = { 0, 0, 0 };
+    for (int k = 0; k < n_ch; ++k) {
+        ch[k].p0    = k * PC;
+        ch[k].pc    = PC;
+        ch[k].hcd_a = a_bo[k]->ptr;
+        ch[k].hcd_y = dy_bo[k & 1]->ptr;
+        ch[k].hcu_a = ua_bo[k & 1]->ptr;
+        ch[k].slay  = true;
+        ch[k].up32  = true;
+        vt[k] = std::min(T_CH, (M - ch[k].p0 * 256 + 15) / 16);
+        vp[k] = std::min(PC, n_pass - ch[k].p0);
+    }
+    const bool zero_pad = (eng.hc_upgm_zero_m != M);
+    const DenseYLayout yd(8, 4, 4, PC, 9);
+
+    int  prep_sub[3] = { 0, 0, 0 };
+    bool dn_done[3]  = { false, false, false };
+    bool mid_done[3] = { false, false, false };
+    bool up_done[3]  = { false, false, false };
+    bool der_done[3] = { false, false, false };
+    const int n_jobs = 2 * n_ch;
+    int next_job  = 0;
+    int in_flight = -1;
+
+    auto job_ready = [&](int j) -> bool {
+        const int k = j >> 1;
+        return (j & 1) ? mid_done[k] : (prep_sub[k] == N_SUB);
+    };
+    auto run_of = [&](int j) -> xrt::run & { return (j & 1) ? k_up[j >> 1]->run : k_dn.run; };
+    auto start_job = [&](int j) {
+        const int k = j >> 1;
+        if (j & 1) {
+            xrt::run & r = k_up[k]->run;
+            r.set_arg(0, ua_bo[k & 1]->bo);
+            r.set_arg(1, w_upgm);
+            r.set_arg(2, a_bo[k]->bo);
+            r.set_arg(3, bo_cur_dense_a.bo);
+            r.start();
+        } else {
+            k_dn.run.set_arg(0, a_bo[k]->bo);
+            k_dn.run.set_arg(1, w_down);
+            k_dn.run.set_arg(2, dy_bo[k & 1]->bo);
+            k_dn.run.start();
+        }
+        in_flight = j;
+    };
+    // block = false: poll; returns false only on an NPU error
+    auto settle = [&](bool block) -> bool {
+        if (in_flight < 0) return true;
+        xrt::run & r = run_of(in_flight);
+        ert_cmd_state st;
+        if (block) {
+            const double tw = now_ms();
+            st = r.wait();
+            ((in_flight & 1) ? eng.stats.hc_npu_up_ms : eng.stats.hc_npu_dn_ms) += now_ms() - tw;
+        } else {
+            st = r.state();
+            if (st == ERT_CMD_STATE_NEW || st == ERT_CMD_STATE_QUEUED || st == ERT_CMD_STATE_RUNNING ||
+                st == ERT_CMD_STATE_SUBMITTED) {
+                return true;
+            }
+            if (st == ERT_CMD_STATE_COMPLETED) st = r.wait();
+        }
+        if (st != ERT_CMD_STATE_COMPLETED) return false;
+        const int k = in_flight >> 1;
+        if (in_flight & 1) up_done[k] = true; else dn_done[k] = true;
+        in_flight = -1;
+        return true;
+    };
+    auto do_prep = [&](int k, int sub) {
+        const double t = now_ms();
+        const int a = (int) ((int64_t) vt[k] * sub / N_SUB);
+        const int b = (int) ((int64_t) vt[k] * (sub + 1) / N_SUB);
+        if (b > a) hc_step_prep(eng, M, P, eps, w_norm, comb, ch[k], a, b, true, n_threads);
+        if (sub == N_SUB - 1 && zero_pad && vt[k] < T_CH) {
+            hc_step_prep(eng, M, P, eps, w_norm, comb, ch[k], vt[k], T_CH, true, n_threads);
+        }
+        eng.stats.hc_prep_ms += now_ms() - t;
+    };
+    auto do_mid = [&](int k) {
+        const double t = now_ms();
+        invalidate_y_passes(ch[k].hcd_y, yd, vp[k], n_threads);
+        const double t1 = now_ms();
+        eng.stats.hc_npu_dn_ms += t1 - t;
+        hc_step_mid(eng, M, ch[k], 0, vt[k], n_threads);
+        if (zero_pad && vt[k] < T_CH) hc_step_mid(eng, M, ch[k], vt[k], T_CH, n_threads);
+        eng.stats.hc_mid_ms += now_ms() - t1;
+    };
+    auto do_derive = [&](int k) {
+        const double t = now_ms();
+        invalidate_cur_passes(bo_cur_dense_a.ptr, P, ch[k].p0, vp[k], n_threads);
+        hc_derive_cur(eng, M, P, bo_cur_dense_a.ptr, cur_flags, ch[k].p0 * 16, ch[k].p0 * 16 + vt[k], n_threads);
+        eng.stats.hc_post_ms += now_ms() - t;
+    };
+
+    for (;;) {
+        if (!settle(false)) return false;
+        if (in_flight < 0 && next_job < n_jobs && job_ready(next_job)) {
+            start_job(next_job);
+            ++next_job;
+        }
+        int k_sel = -1;
+        for (int k = 0; k < n_ch && k_sel < 0; ++k) if (dn_done[k] && !mid_done[k]) k_sel = k;
+        if (k_sel >= 0) { do_mid(k_sel); mid_done[k_sel] = true; continue; }
+        for (int k = 0; k < n_ch && k_sel < 0; ++k) if (prep_sub[k] < N_SUB) k_sel = k;
+        if (k_sel >= 0) { do_prep(k_sel, prep_sub[k_sel]); ++prep_sub[k_sel]; continue; }
+        if (cur_flags) {
+            for (int k = 0; k < n_ch && k_sel < 0; ++k) if (up_done[k] && !der_done[k]) k_sel = k;
+            if (k_sel >= 0) { do_derive(k_sel); der_done[k_sel] = true; continue; }
+        }
+        if (in_flight >= 0) { if (!settle(true)) return false; continue; }
+        if (next_job < n_jobs) {
+            GGML_ASSERT(job_ready(next_job) && "hc_upgm pipe: next NPU job has unmet inputs");
+            continue;
+        }
+        break;
+    }
+    // Passes past the last chunk hold no tokens: zero them in the next op's dense A.
+    if (n_ch * PC < P) {
+        const double t = now_ms();
+        hc_zero_cur_passes(bo_cur_dense_a.ptr, P, n_ch * PC, P, n_threads);
+        eng.stats.hc_post_ms += now_ms() - t;
+    }
+    eng.hc_upgm_zero_m = M;
     return true;
 }
 
@@ -5877,6 +6252,7 @@ bool llama_xdna_full_prefill_run(
             if (!run_hc_mix(eng, M, P, eps, lw.hc_attn_norm,
                             const_cast<xrt::bo &>(lw.w_hc_attn_down),
                             const_cast<xrt::bo &>(lw.w_hc_attn_up),
+                            const_cast<xrt::bo &>(lw.w_hc_attn_upgm),
                             bo_cur_dense_a, pending, attn_cur_flags, n_threads)) {
                 return false;
             }
@@ -5901,6 +6277,7 @@ bool llama_xdna_full_prefill_run(
             if (!run_hc_mix(eng, M, P, eps, lw.hc_ffn_norm,
                             const_cast<xrt::bo &>(lw.w_hc_ffn_down),
                             const_cast<xrt::bo &>(lw.w_hc_ffn_up),
+                            const_cast<xrt::bo &>(lw.w_hc_ffn_upgm),
                             bo_cur_dense_a, pending, CUR_NEED_BF16 | CUR_NEED_XMOE, n_threads)) {
                 return false;
             }
