@@ -787,6 +787,19 @@ struct FullCfg {
     // MoE DN rows staged for the combine: 0 = BF16 (4,096 B per row), 1 = the NPU BFP16 blocks (2,304 B per row).
     // Both hold the same values (BFP16 -> BF16 is exact), so the combine results are the same. LLAMA_XDNA_MOE_FLAT_BFP=0 turns it off.
     int moe_flat_bfp = 1;
+    // Router logits and shared-expert gate from the shexp GEMM (w8_shexp_rtr_gu, V19 ELF) instead of the CPU:
+    // 1 = P = 84 calls (there the CPU router also reads the BFP16 HC output: 12K PPL +0.04%), 2 = every call (P <= 32
+    // reads exact HC outputs on the CPU: 32 x 512 PPL +0.5% without rescoring), 0 = off. LLAMA_XDNA_RTR_NPU;
+    // LLAMA_XDNA_RTR_CTL names a file with the value read per call (A/B).
+    int rtr_npu = 1;
+    // > 0: the NPU logits pick this many candidates per token and the CPU recomputes their logits (and the shared-expert
+    // gate) from cur_bf16, so the top-8 and its weights match the CPU router. LLAMA_XDNA_RTR_RESCORE.
+    int rtr_rescore = 0;
+    // QSA: decode/norm/RoPE Q inside the FA hex pack, gate unpack during the FA run (LLAMA_XDNA_QSA_FUSED_Q;
+    // LLAMA_XDNA_QSA_CTL names a file with 0 / 1 read per call)
+    int qsa_fused_q = 1;
+    // MTP drafter prompt catch-up on the NPU (LLAMA_XDNA_MTP_NPU; LLAMA_XDNA_MTP_CTL names a file with 0 / 1 per call)
+    int mtp_npu = 1;
 };
 
 static const FullCfg & get_cfg() {
@@ -836,6 +849,18 @@ static const FullCfg & get_cfg() {
         if (const char * v = std::getenv("LLAMA_XDNA_MOE_FLAT_BFP"); v && v[0] != '\0') {
             cfg.moe_flat_bfp = std::atoi(v);
         }
+        if (const char * v = std::getenv("LLAMA_XDNA_RTR_NPU"); v && v[0] != '\0') {
+            cfg.rtr_npu = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MTP_NPU"); v && v[0] != '\0') {
+            cfg.mtp_npu = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_QSA_FUSED_Q"); v && v[0] != '\0') {
+            cfg.qsa_fused_q = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_RTR_RESCORE"); v && v[0] != '\0') {
+            cfg.rtr_rescore = std::max(0, std::min(N_EXP, std::atoi(v)));
+        }
         const char * home = std::getenv("HOME");
         std::string hdir = home ? std::string(home) : std::string("/home/chihmin");
         if (const char * v = std::getenv("LLAMA_XDNA_FULL_ELF"); v && v[0] != '\0') {
@@ -884,6 +909,7 @@ struct BoBuf {
 };
 
 struct LayerWeights {
+    int  il = -1;
     bool is_recr = false;
     bool is_ple  = false;
 
@@ -896,6 +922,8 @@ struct LayerWeights {
     xrt::bo w_hc_ffn_upgm;
     xrt::bo w_out2k;
     xrt::bo w_shexp_gu;
+    xrt::bo w_shexp_rtr_gu;    // V19 ELF: rows [gate 512 | up 512 | router 256 | shexp gate 1 | zero 63]
+    bool    has_shexp_rtr = false;
     xrt::bo w_shexp_dn;
     xrt::bo w_gdn_qkv;   // GDN only
     xrt::bo w_qsa_q;     // QSA only
@@ -955,6 +983,16 @@ struct ModelWeightPack {
     int64_t              n_vocab     = 0;
 };
 
+// MTP block (blk.40) weights for the prompt catch-up: only what its KV and indexer caches depend on
+struct MtpWeightPack {
+    const llama_model * model_ptr = nullptr;
+    LayerWeights       lw;         // hc_attn_* (norm, down, up, upgm), w_qsa_kvi, attn_k_norm, idx_k_norm
+    xrt::bo            w_eh_e;     // eh_proj columns 0..2047 (enorm(e) half), w8_qsa_kvi shape (K 2048 -> N 2048)
+    xrt::bo            w_eh_h;     // eh_proj columns 2048..4095 (hnorm(h_s) half)
+    std::vector<float> enorm;      // [2048]
+    std::vector<float> hnorm;      // [4][2048]
+};
+
 struct FullStats {
     uint64_t calls = 0;
     uint64_t tokens = 0;
@@ -985,12 +1023,19 @@ struct FullStats {
     double qsa_fa_unpack_ms = 0.0;
     double qsa_out_ms = 0.0;
     double ffn_shexp_rtr_ms = 0.0;
+    double ffn_rtr_ms = 0.0;      // router logits + shared-expert gate (CPU GEMM, or NPU wait + decode)
+    double ffn_top_ms = 0.0;      // softmax + top-8
+    double ffn_plan_ms = 0.0;     // counting sort + bucket plan
+    double ffn_sgu_wait_ms = 0.0; // wait for w8_shexp_gu
+    double ffn_swi_ms = 0.0;      // SwiGLU + w8_shexp_dn launch
     double moe_gu_ms = 0.0;
     double moe_gu_wait_ms = 0.0;
     double moe_dn_ms = 0.0;
     double moe_dn_wait_ms = 0.0;
     double moe_combine_ms = 0.0;
     double head_ms = 0.0;
+    uint64_t mtp_calls = 0;
+    double mtp_ms = 0.0;
     double w_load_ms = 0.0;
     uint64_t moe_tier_cnt[10] = { 0 }; // b8p8, b16p6, b16p4, b32p3, b64p2, b32p2, b64p1, b64rp4, b16rp4, b64rp2
     uint64_t qsa_flg_cnt[3]   = { 0 }; // flg=0 (skip), flg=1 (dense ASM), flg=2 (masked)
@@ -1208,10 +1253,17 @@ struct FullEngine {
     std::unordered_map<std::string, KernelSlot> kernels;
     std::unordered_map<std::string, BoBuf>      scratch_bos;
     std::unique_ptr<ModelWeightPack>            weights;
+    std::unique_ptr<MtpWeightPack>              mtp;
     FullStats stats;
     int hc_pipe_zero_m = -1; // M for which the padded tiles of the HC chunk A buffers hold zeros
     int hc_upgm_zero_m = -1; // same for the 28-pass chunk buffers of HC mode 3
     int hc_pipe_cur    = 0;  // HC mode of the current call (cfg.hc_pipe or LLAMA_XDNA_HC_CTL)
+    int rtr_npu_cur    = 0;  // router on the NPU in the last FFN of the current call
+    int qsa_fused_cur  = 1;  // cfg.qsa_fused_q, or the LLAMA_XDNA_QSA_CTL file, for the current call
+    // ple_normed rows [0, hn_host_m) = h_nextn_dev rows [0, hn_host_m) written by the last trunk call (for the MTP catch-up)
+    bool                hn_host_valid = false;
+    int                 hn_host_m     = 0;
+    const ggml_tensor * hn_host_t     = nullptr;
     bool moe_flat_bfp_cur = false; // moe_y_flat row format of the current call (cfg.moe_flat_bfp or LLAMA_XDNA_HC_CTL)
 
     // Reusable host scratch buffers (grown on demand, zero per-call heap churn!)
@@ -1356,6 +1408,133 @@ struct FullEngine {
         return bo;
     }
 
+    // hc_down_inject (K=8192 -> N=260 padded to 288, NC=4, NW=9, KB=32, CH=8, SPLIT_K=1)
+    xrt::bo pack_hc_down_bo(const ggml_tensor * t_di, const ggml_tensor * t_d, const ggml_tensor * t_i) {
+        const auto & cfg = get_cfg();
+        const ggml_tensor * key_t = t_di ? t_di : t_d;
+        std::string ck = "w8_v16_" + sanitize_fn(key_t->name) + "_t" + std::to_string((int) key_t->type) + "_hcdown";
+        const size_t W_OBJ = 8448;
+        const size_t bo_bytes = (size_t) NCOL * 4 * 9 * W_OBJ;
+        return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
+            std::vector<float> mat;
+            if (t_di) {
+                download_tensor_f32(t_di, mat); // [260, 8192]
+            } else {
+                std::vector<float> md, mi;
+                download_tensor_f32(t_d, md);
+                download_tensor_f32(t_i, mi);
+                mat.resize((size_t) 260 * HC_DIM);
+                std::memcpy(mat.data(), md.data(), (size_t) 256 * HC_DIM * sizeof(float));
+                std::memcpy(mat.data() + (size_t) 256 * HC_DIM, mi.data(), (size_t) 4 * HC_DIM * sizeof(float));
+            }
+            for (int s = 0; s < 4; ++s) {
+                pack_dense_w8_slice_f32rows(mat.data(), 260, 288, s * 2048, HC_DIM, 32, 8, dst, 4 * 9, s, cfg.n_threads);
+            }
+        });
+    }
+
+    // simple dense W8 (cache file names shared with the earlier llama_weights packs)
+    xrt::bo pack_simple_w8_bo(const ggml_tensor * t, int KB, int CH, int NC, int NW) {
+        const auto & cfg = get_cfg();
+        std::string ck = "w8_" + sanitize_fn(t->name) + "_t" + std::to_string((int) t->type) + "_b0";
+        const size_t W_OBJ = (size_t) 2 * KB * 2 * 64 + (size_t) 2 * (KB / 4) * 2 * 8;
+        const size_t bo_bytes = (size_t) NCOL * NC * NW * W_OBJ;
+        return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
+            std::vector<float> mat;
+            download_tensor_f32(t, mat);
+            pack_dense_w8_slice_f32rows(mat.data(), (int) t->ne[1], (int) t->ne[1], 0, (int) t->ne[0], KB, CH, dst, NC * NW, 0, cfg.n_threads);
+        });
+    }
+
+    // hc_upgm: column c, W tile t = dblk * 4 + s holds W_up rows s * 2048 + 256 c + 32 dblk + [0, 32), so the 4 tiles
+    // of each 32-dim output block reach the post core back to back; * 0.5 (exact) makes the GEMM give gate / 2.
+    xrt::bo pack_upgm_bo(const ggml_tensor * t) {
+        const auto & cfg = get_cfg();
+        std::string ck = "w8_" + sanitize_fn(t->name) + "_t" + std::to_string((int) t->type) + "_upgm";
+        const size_t bo_bytes = (size_t) NCOL * 32 * 8448;
+        return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
+            std::vector<float> mat;
+            download_tensor_f32(t, mat); // [8192 rows, 256]
+            GGML_ASSERT(t->ne[0] == HC_LR && t->ne[1] == HC_DIM);
+            std::vector<float> perm((size_t) HC_DIM * HC_LR);
+            for (int c = 0; c < 8; ++c) {
+                for (int db = 0; db < 8; ++db) {
+                    for (int s = 0; s < 4; ++s) {
+                        for (int i = 0; i < 32; ++i) {
+                            const size_t np = (size_t) ((c * 32 + db * 4 + s) * 32 + i);
+                            const size_t n  = (size_t) (s * D_MODEL + c * 256 + db * 32 + i);
+                            for (int k = 0; k < HC_LR; ++k) perm[np * HC_LR + k] = 0.5f * mat[n * HC_LR + k];
+                        }
+                    }
+                }
+            }
+            pack_dense_w8_slice_f32rows(perm.data(), HC_DIM, HC_DIM, 0, HC_LR, 32, 1, dst, 32, 0, cfg.n_threads);
+        });
+    }
+
+    // Fused K[512] | V[512] | idxQ[512] | idxK[128] | pad[384] = 2048 rows (NC=2, NW=32)
+    xrt::bo pack_qsa_kvi_bo(const llama_layer & ml, int il) {
+        const auto & cfg = get_cfg();
+        std::string ck = "w8_v16_blk_" + std::to_string(il) + "_qsa_kvi";
+        const size_t bo_bytes = (size_t) NCOL * 2 * 32 * 8448;
+        return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
+            std::vector<float> mk, mv, miq, mik;
+            download_tensor_f32(ml.wk, mk);
+            download_tensor_f32(ml.wv, mv);
+            download_tensor_f32(ml.index_q_proj, miq);
+            download_tensor_f32(ml.index_k_proj, mik);
+            std::vector<float> fused((size_t) 2048 * 2048, 0.0f);
+            std::memcpy(fused.data() + (size_t)    0 * 2048, mk.data(),  (size_t) 512 * 2048 * sizeof(float));
+            std::memcpy(fused.data() + (size_t)  512 * 2048, mv.data(),  (size_t) 512 * 2048 * sizeof(float));
+            std::memcpy(fused.data() + (size_t) 1024 * 2048, miq.data(), (size_t) 512 * 2048 * sizeof(float));
+            std::memcpy(fused.data() + (size_t) 1536 * 2048, mik.data(), (size_t) 128 * 2048 * sizeof(float));
+            pack_dense_w8_slice_f32rows(fused.data(), 2048, 2048, 0, 2048, 32, 8, dst, 2 * 32, 0, cfg.n_threads);
+        });
+    }
+
+    bool ensure_mtp_weights(const llama_model & model) {
+        if (mtp && mtp->model_ptr == &model) return true;
+        const auto & hp = model.hparams;
+        const int il = (int) hp.n_layer();
+        if (hp.n_layer_nextn != 1 || (int) model.layers.size() <= il) return false;
+        const auto & ml = model.layers[il];
+        if (!ml.nextn.eh_proj || !ml.nextn.enorm || !ml.nextn.hnorm || !ml.hc_attn_norm || !ml.hc_attn_up ||
+            !ml.wk || !ml.wv || !ml.index_q_proj || !ml.index_k_proj || !ml.attn_k_norm || !ml.index_k_norm) {
+            return false;
+        }
+        if (ml.nextn.eh_proj->ne[0] != 2 * D_MODEL || ml.nextn.eh_proj->ne[1] != D_MODEL ||
+            ml.nextn.hnorm->ne[0] != D_MODEL || ggml_nelements(ml.nextn.hnorm) != HC_DIM) {
+            return false;
+        }
+        const double t0 = now_ms();
+        auto m = std::make_unique<MtpWeightPack>();
+        m->model_ptr = &model;
+        auto & lw = m->lw;
+        lw.il = il;
+        download_tensor_f32(ml.hc_attn_norm, lw.hc_attn_norm);
+        lw.w_hc_attn_down = pack_hc_down_bo(ml.hc_attn_down_inject, ml.hc_attn_down, ml.hc_attn_inject);
+        lw.w_hc_attn_up   = pack_simple_w8_bo(ml.hc_attn_up, 8, 4, 4, 32);
+        if (kernels.count("hc_upgm_p84")) lw.w_hc_attn_upgm = pack_upgm_bo(ml.hc_attn_up);
+        lw.w_qsa_kvi = pack_qsa_kvi_bo(ml, il);
+        download_tensor_f32(ml.attn_k_norm,  lw.attn_k_norm);
+        download_tensor_f32(ml.index_k_norm, lw.idx_k_norm);
+        const size_t bo_bytes = (size_t) NCOL * 2 * 32 * 8448;
+        const std::string ck = "w8_" + sanitize_fn(ml.nextn.eh_proj->name) + "_t" + std::to_string((int) ml.nextn.eh_proj->type);
+        for (int half = 0; half < 2; ++half) {
+            (half ? m->w_eh_h : m->w_eh_e) = load_or_pack_w8_bo(ck + (half ? "_h" : "_e"), bo_bytes, [&](uint8_t * dst) {
+                std::vector<float> mat;
+                download_tensor_f32(ml.nextn.eh_proj, mat); // [2048 rows][4096]
+                pack_dense_w8_slice_f32rows(mat.data(), D_MODEL, D_MODEL, half * D_MODEL, 2 * D_MODEL, 32, 8, dst, 2 * 32, 0,
+                                            get_cfg().n_threads);
+            });
+        }
+        download_tensor_f32(ml.nextn.enorm, m->enorm);
+        download_tensor_f32(ml.nextn.hnorm, m->hnorm);
+        mtp = std::move(m);
+        std::fprintf(stderr, "[XDNA-MTP-PREFILL] blk.%d weights ready in %.1f ms\n", il, now_ms() - t0);
+        return true;
+    }
+
     bool ensure_weights(const llama_model & model) {
         if (weights && weights->model_ptr == &model) return true;
         const double t0 = now_ms();
@@ -1391,6 +1570,7 @@ struct FullEngine {
         for (int il = 0; il < N_LAYER; ++il) {
             const auto & ml = model.layers[il];
             auto & lw = wp->layers[il];
+            lw.il      = il;
             lw.is_recr = hp.is_recr(il);
             lw.is_ple  = hp.is_ple(il);
 
@@ -1398,72 +1578,19 @@ struct FullEngine {
             download_tensor_f32(ml.hc_attn_norm, lw.hc_attn_norm);
             download_tensor_f32(ml.hc_ffn_norm,  lw.hc_ffn_norm);
 
-            // Helper to load/pack hc_down_inject (K=8192 -> N=260 padded to 288, NC=4, NW=9, KB=32, CH=8, SPLIT_K=1)
-            auto pack_hc_down = [&](const ggml_tensor * t_di, const ggml_tensor * t_d, const ggml_tensor * t_i) -> xrt::bo {
-                const ggml_tensor * key_t = t_di ? t_di : t_d;
-                std::string ck = "w8_v16_" + sanitize_fn(key_t->name) + "_t" + std::to_string((int) key_t->type) + "_hcdown";
-                const size_t W_OBJ = 8448;
-                const size_t bo_bytes = (size_t) NCOL * 4 * 9 * W_OBJ;
-                return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
-                    std::vector<float> mat;
-                    if (t_di) {
-                        download_tensor_f32(t_di, mat); // [260, 8192]
-                    } else {
-                        std::vector<float> md, mi;
-                        download_tensor_f32(t_d, md);
-                        download_tensor_f32(t_i, mi);
-                        mat.resize((size_t) 260 * HC_DIM);
-                        std::memcpy(mat.data(), md.data(), (size_t) 256 * HC_DIM * sizeof(float));
-                        std::memcpy(mat.data() + (size_t) 256 * HC_DIM, mi.data(), (size_t) 4 * HC_DIM * sizeof(float));
-                    }
-                    for (int s = 0; s < 4; ++s) {
-                        pack_dense_w8_slice_f32rows(mat.data(), 260, 288, s * 2048, HC_DIM, 32, 8, dst, 4 * 9, s, cfg.n_threads);
-                    }
-                });
-            };
-            lw.w_hc_attn_down = pack_hc_down(ml.hc_attn_down_inject, ml.hc_attn_down, ml.hc_attn_inject);
-            lw.w_hc_ffn_down  = pack_hc_down(ml.hc_ffn_down_inject,  ml.hc_ffn_down,  ml.hc_ffn_inject);
+            lw.w_hc_attn_down = pack_hc_down_bo(ml.hc_attn_down_inject, ml.hc_attn_down, ml.hc_attn_inject);
+            lw.w_hc_ffn_down  = pack_hc_down_bo(ml.hc_ffn_down_inject,  ml.hc_ffn_down,  ml.hc_ffn_inject);
 
-            // Helper for simple dense W8 (reuses existing llama_weights cache filenames!)
             auto pack_simple_w8 = [&](const ggml_tensor * t, int KB, int CH, int NC, int NW) -> xrt::bo {
-                std::string ck = "w8_" + sanitize_fn(t->name) + "_t" + std::to_string((int) t->type) + "_b0";
-                const size_t W_OBJ = (size_t) 2 * KB * 2 * 64 + (size_t) 2 * (KB / 4) * 2 * 8;
-                const size_t bo_bytes = (size_t) NCOL * NC * NW * W_OBJ;
-                return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
-                    std::vector<float> mat;
-                    download_tensor_f32(t, mat);
-                    pack_dense_w8_slice_f32rows(mat.data(), (int) t->ne[1], (int) t->ne[1], 0, (int) t->ne[0], KB, CH, dst, NC * NW, 0, cfg.n_threads);
-                });
+                return pack_simple_w8_bo(t, KB, CH, NC, NW);
             };
             lw.w_hc_attn_up = pack_simple_w8(ml.hc_attn_up, 8, 4, 4, 32);
             lw.w_hc_ffn_up  = pack_simple_w8(ml.hc_ffn_up,  8, 4, 4, 32);
             // hc_upgm: column c, W tile t = dblk * 4 + s holds W_up rows s * 2048 + 256 c + 32 dblk + [0, 32), so the 4 tiles
             // of each 32-dim output block reach the post core back to back; * 0.5 (exact) makes the GEMM give gate / 2.
             if (kernels.count("hc_upgm_p84")) {
-                auto pack_upgm = [&](const ggml_tensor * t) -> xrt::bo {
-                    std::string ck = "w8_" + sanitize_fn(t->name) + "_t" + std::to_string((int) t->type) + "_upgm";
-                    const size_t bo_bytes = (size_t) NCOL * 32 * 8448;
-                    return load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
-                        std::vector<float> mat;
-                        download_tensor_f32(t, mat); // [8192 rows, 256]
-                        GGML_ASSERT(t->ne[0] == HC_LR && t->ne[1] == HC_DIM);
-                        std::vector<float> perm((size_t) HC_DIM * HC_LR);
-                        for (int c = 0; c < 8; ++c) {
-                            for (int db = 0; db < 8; ++db) {
-                                for (int s = 0; s < 4; ++s) {
-                                    for (int i = 0; i < 32; ++i) {
-                                        const size_t np = (size_t) ((c * 32 + db * 4 + s) * 32 + i);
-                                        const size_t n  = (size_t) (s * D_MODEL + c * 256 + db * 32 + i);
-                                        for (int k = 0; k < HC_LR; ++k) perm[np * HC_LR + k] = 0.5f * mat[n * HC_LR + k];
-                                    }
-                                }
-                            }
-                        }
-                        pack_dense_w8_slice_f32rows(perm.data(), HC_DIM, HC_DIM, 0, HC_LR, 32, 1, dst, 32, 0, cfg.n_threads);
-                    });
-                };
-                lw.w_hc_attn_upgm = pack_upgm(ml.hc_attn_up);
-                lw.w_hc_ffn_upgm  = pack_upgm(ml.hc_ffn_up);
+                lw.w_hc_attn_upgm = pack_upgm_bo(ml.hc_attn_up);
+                lw.w_hc_ffn_upgm  = pack_upgm_bo(ml.hc_ffn_up);
             }
             lw.w_shexp_dn   = pack_simple_w8(ml.ffn_down_shexp, 16, 4, 1, 32);
 
@@ -1480,6 +1607,27 @@ struct FullEngine {
                     pack_dense_w8_slice_f32rows(mg.data(), 512, 512, 0, 2048, 32, 8, dst, 32, 0, cfg.n_threads);
                     pack_dense_w8_slice_f32rows(mu.data(), 512, 512, 0, 2048, 32, 8, dst, 32, 1, cfg.n_threads);
                 });
+            }
+
+            // shexp Gate+Up + router + shexp gate in one W8 GEMM (V19 ELF): 42 objects of 32 rows
+            if (kernels.count("w8_shexp_rtr_gu_p84")) {
+                std::string ck = "w8_" + sanitize_fn(ml.ffn_up_shexp->name) + "_rtr_t" +
+                                 std::to_string((int) ml.ffn_up_shexp->type) + "_b0";
+                const size_t bo_bytes = (size_t) NCOL * 42 * 8448;
+                GGML_ASSERT(kernels.at("w8_shexp_rtr_gu_p84").bo_sizes[1] == bo_bytes);
+                lw.w_shexp_rtr_gu = load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
+                    std::vector<float> mg, mu, mr, mgs;
+                    download_tensor_f32(ml.ffn_gate_shexp, mg);
+                    download_tensor_f32(ml.ffn_up_shexp, mu);
+                    download_tensor_f32(ml.ffn_gate_inp, mr);
+                    download_tensor_f32(ml.ffn_gate_inp_shexp, mgs);
+                    pack_dense_w8_slice_f32rows(mg.data(),  512, 512, 0, 2048, 32, 8, dst, 42, 0,  cfg.n_threads);  // objects 0..15
+                    pack_dense_w8_slice_f32rows(mu.data(),  512, 512, 0, 2048, 32, 8, dst, 42, 1,  cfg.n_threads);  // 16..31
+                    pack_dense_w8_slice_f32rows(mr.data(),  256, 256, 0, 2048, 32, 8, dst, 42, 4,  cfg.n_threads);  // 32..39
+                    pack_dense_w8_slice_f32rows(mgs.data(), 1,   32,  0, 2048, 32, 8, dst, 42, 40, cfg.n_threads);  // 40
+                    pack_dense_w8_slice_f32rows(mgs.data(), 0,   32,  0, 2048, 32, 8, dst, 42, 41, cfg.n_threads);  // 41 (zero)
+                });
+                lw.has_shexp_rtr = true;
             }
 
             // Attention / SSM output projection (SPLIT_K=2, reuses _w2k.bin cache!)
@@ -1515,22 +1663,7 @@ struct FullEngine {
             } else {
                 // QSA full-attention layer
                 lw.w_qsa_q = pack_simple_w8(ml.wq, 32, 8, 8, 32);
-                // Fused K[512] | V[512] | idxQ[512] | idxK[128] | pad[384] = 2048 rows (NC=2, NW=32)
-                std::string ck = "w8_v16_blk_" + std::to_string(il) + "_qsa_kvi";
-                const size_t bo_bytes = (size_t) NCOL * 2 * 32 * 8448;
-                lw.w_qsa_kvi = load_or_pack_w8_bo(ck, bo_bytes, [&](uint8_t * dst) {
-                    std::vector<float> mk, mv, miq, mik;
-                    download_tensor_f32(ml.wk, mk);
-                    download_tensor_f32(ml.wv, mv);
-                    download_tensor_f32(ml.index_q_proj, miq);
-                    download_tensor_f32(ml.index_k_proj, mik);
-                    std::vector<float> fused((size_t) 2048 * 2048, 0.0f);
-                    std::memcpy(fused.data() + (size_t)    0 * 2048, mk.data(),  (size_t) 512 * 2048 * sizeof(float));
-                    std::memcpy(fused.data() + (size_t)  512 * 2048, mv.data(),  (size_t) 512 * 2048 * sizeof(float));
-                    std::memcpy(fused.data() + (size_t) 1024 * 2048, miq.data(), (size_t) 512 * 2048 * sizeof(float));
-                    std::memcpy(fused.data() + (size_t) 1536 * 2048, mik.data(), (size_t) 128 * 2048 * sizeof(float));
-                    pack_dense_w8_slice_f32rows(fused.data(), 2048, 2048, 0, 2048, 32, 8, dst, 2 * 32, 0, cfg.n_threads);
-                });
+                lw.w_qsa_kvi = pack_qsa_kvi_bo(ml, il);
                 download_tensor_f32(ml.attn_q_norm,  lw.attn_q_norm);
                 download_tensor_f32(ml.attn_k_norm,  lw.attn_k_norm);
                 download_tensor_f32(ml.index_q_norm, lw.idx_q_norm);
@@ -1831,6 +1964,61 @@ static void pack_dense_a_f32(const float * x, int M, int row_stride, int k_off,
                 } else {
                     stream_copy_64(d0, tile, tile_bytes);
                 }
+            }
+        }
+        _mm_sfence();
+    }
+}
+
+// Dense A (KB = 32, CH = 8, K = 2048) of rms_norm(row(t)[k_off, k_off + 2048)) * w, where row(0) = row0 and
+// row(t) = x + (t - 1) * row_stride for t > 0 (the MTP block reads the h of the previous token).
+static void pack_dense_a_rmsnorm_shift1(const float * row0, const float * x, int M, int row_stride, int k_off,
+                                        const float * w, float eps, int P, uint8_t * dst_a, int n_threads) {
+    const size_t tile_bytes = (size_t) 32 * 16 * 9;
+    const size_t a_obj      = (size_t) 4 * tile_bytes;
+    const size_t col_stride = (size_t) P * 4 * a_obj;
+    const int n_tiles = P * 16;
+
+    #pragma omp parallel num_threads(n_threads)
+    {
+        #pragma omp for schedule(static)
+        for (int ti = 0; ti < n_tiles; ++ti) {
+            const int p     = ti >> 4;
+            const int rcore = (ti >> 2) & 3;
+            const int rp    = ti & 3;
+            const int m_base = p * 256 + rcore * 64 + rp * 16;
+            const size_t off_in_col = ((size_t) p * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
+            alignas(64) uint8_t tile[4608];
+
+            if (m_base >= M) {
+                for (int c = 0; c < 8; ++c) stream_zero_64(dst_a + (size_t) c * col_stride + off_in_col, tile_bytes);
+                continue;
+            }
+            const int r_lim = std::min(16, M - m_base);
+            const float * src[16];
+            float rs[16];
+            for (int r = 0; r < r_lim; ++r) {
+                const int t = m_base + r;
+                src[r] = (t == 0 ? row0 : x + (size_t) (t - 1) * row_stride) + k_off;
+                __m512 sv = _mm512_setzero_ps();
+                for (int d = 0; d < D_MODEL; d += 16) {
+                    const __m512 v = _mm512_loadu_ps(src[r] + d);
+                    sv = _mm512_fmadd_ps(v, v, sv);
+                }
+                rs[r] = 1.0f / std::sqrt(_mm512_reduce_add_ps(sv) / (float) D_MODEL + eps);
+            }
+            for (int c = 0; c < 8; ++c) {
+                if (r_lim < 16) std::memset(tile, 0, tile_bytes);
+                for (int kb = 0; kb < 32; ++kb) {
+                    uint8_t * dk = tile + (size_t) kb * 144;
+                    const int k0 = c * 256 + kb * 8;
+                    const __m256 wv = _mm256_loadu_ps(w + k0);
+                    for (int r = 0; r < r_lim; ++r) {
+                        const __m256 v = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(src[r] + k0), _mm256_set1_ps(rs[r])), wv);
+                        quant_f32_block8(v, dk + r * 9);
+                    }
+                }
+                stream_copy_64(dst_a + (size_t) c * col_stride + off_in_col, tile, tile_bytes);
             }
         }
         _mm_sfence();
@@ -4184,7 +4372,7 @@ struct KPoolMeta {
     std::vector<int64_t> idx_k_idxs;    // [M] indexer raw cell indices
     std::vector<int32_t> pool_cells;    // [n_pool] pooled V-plane perm_rep rows
     std::vector<int32_t> pool_idxs;     // [n_pool * 4] member cells
-    std::vector<ggml_fp16_t> pool_mask; // [M * n_pool]
+    std::vector<ggml_fp16_t> pool_mask; // [M * n_pool], only when !is_prefix_contiguous (CPU attention fallback)
     std::vector<int32_t> tail_idxs;     // [M * 3]
     std::vector<int32_t> new_pool_idxs; // [n_new * 4]
     std::vector<int64_t> new_pool_rep;  // [n_new]
@@ -4210,19 +4398,20 @@ static void extract_kpool_meta(FullEngine & eng,
     meta.n_new  = mctx_hyb->get_n_kpool_new();
     meta.n_kv   = mctx_idx->get_n_kv();
 
+  auto run_tables = [&](bool with_mask) {
     // Allocate one contiguous host ggml buffer for all temporary index tensors so set_input_kpool checks pass!
     const size_t s_k     = (size_t) M * sizeof(int64_t);
     const size_t s_ik    = (size_t) M * sizeof(int64_t);
     const size_t s_pc    = (size_t) meta.n_pool * sizeof(int32_t);
     const size_t s_pi    = (size_t) kpool * meta.n_pool * sizeof(int32_t);
-    const size_t s_pm    = (size_t) meta.n_pool * M * sizeof(ggml_fp16_t);
     const size_t s_ti    = (size_t) (kpool - 1) * M * sizeof(int32_t);
     const size_t s_npi   = (size_t) kpool * meta.n_new * sizeof(int32_t);
     const size_t s_npr   = (size_t) meta.n_new * sizeof(int64_t);
     const size_t s_nppos = (size_t) 4 * meta.n_new * sizeof(int32_t);
+    const size_t s_pm    = with_mask ? (size_t) meta.n_pool * M * sizeof(ggml_fp16_t) : 0;
     auto align64 = [](size_t x) { return (x + 63u) & ~size_t(63u); };
     const size_t total = align64(s_k) + align64(s_ik) + align64(s_pc) + align64(s_pi) +
-                         align64(s_pm) + align64(s_ti) + align64(s_npi) + align64(s_npr) + align64(s_nppos);
+                         align64(s_ti) + align64(s_npi) + align64(s_npr) + align64(s_nppos) + align64(s_pm);
 
     uint8_t * base = eng.ensure_kpool_host_buf(total);
     size_t off = 0;
@@ -4244,25 +4433,32 @@ static void extract_kpool_meta(FullEngine & eng,
     ggml_tensor t_ik    = mk_tensor(GGML_TYPE_I64, M, 1, s_ik);
     ggml_tensor t_pc    = mk_tensor(GGML_TYPE_I32, meta.n_pool, 1, s_pc);
     ggml_tensor t_pi    = mk_tensor(GGML_TYPE_I32, kpool, meta.n_pool, s_pi);
-    ggml_tensor t_pm    = mk_tensor(GGML_TYPE_F16, meta.n_pool, M, s_pm);
     ggml_tensor t_ti    = mk_tensor(GGML_TYPE_I32, kpool - 1, M, s_ti);
     ggml_tensor t_npi   = mk_tensor(GGML_TYPE_I32, kpool, meta.n_new, s_npi);
     ggml_tensor t_npr   = mk_tensor(GGML_TYPE_I64, meta.n_new, 1, s_npr);
     ggml_tensor t_nppos = mk_tensor(GGML_TYPE_I32, 4 * meta.n_new, 1, s_nppos);
+    ggml_tensor t_pm    = mk_tensor(GGML_TYPE_F16, meta.n_pool, M, s_pm);
 
     mctx_attn->set_input_k_idxs(&t_k, &ubatch);
     mctx_idx->set_input_k_idxs(&t_ik, &ubatch);
-    mctx_hyb->set_input_kpool(&t_pc, &t_pi, &t_pm, &t_ti, nullptr, &t_npi, &t_npr, &ubatch, &t_nppos);
+    // the NPU path builds its own masks: the n_pool x M F16 pool mask (~0.2 GB at 21K) only for the CPU fallback
+    mctx_hyb->set_input_kpool(&t_pc, &t_pi, with_mask ? &t_pm : nullptr, &t_ti, nullptr, &t_npi, &t_npr, &ubatch, &t_nppos);
 
     meta.k_idxs.assign((int64_t *) t_k.data, (int64_t *) t_k.data + M);
     meta.idx_k_idxs.assign((int64_t *) t_ik.data, (int64_t *) t_ik.data + M);
     meta.pool_cells.assign((int32_t *) t_pc.data, (int32_t *) t_pc.data + meta.n_pool);
     meta.pool_idxs.assign((int32_t *) t_pi.data, (int32_t *) t_pi.data + kpool * meta.n_pool);
-    meta.pool_mask.assign((ggml_fp16_t *) t_pm.data, (ggml_fp16_t *) t_pm.data + (size_t) meta.n_pool * M);
     meta.tail_idxs.assign((int32_t *) t_ti.data, (int32_t *) t_ti.data + (size_t) (kpool - 1) * M);
     meta.new_pool_idxs.assign((int32_t *) t_npi.data, (int32_t *) t_npi.data + kpool * meta.n_new);
     meta.new_pool_rep.assign((int64_t *) t_npr.data, (int64_t *) t_npr.data + meta.n_new);
     meta.new_pool_pos.assign((int32_t *) t_nppos.data, (int32_t *) t_nppos.data + 4 * meta.n_new);
+    if (with_mask) {
+        meta.pool_mask.assign((ggml_fp16_t *) t_pm.data, (ggml_fp16_t *) t_pm.data + (size_t) meta.n_pool * M);
+    } else {
+        meta.pool_mask.clear();
+    }
+  };
+  run_tables(false);
 
     // Check if prefix-contiguous: mctx_idx->get_n_kv() is padded up to 256, so use exact k_idxs[0] as n_past!
     meta.n_past = (M > 0) ? (int32_t) meta.k_idxs[0] : 0;
@@ -4290,6 +4486,9 @@ static void extract_kpool_meta(FullEngine & eng,
         }
     }
     meta.is_cold_contiguous = (meta.is_prefix_contiguous && meta.n_past == 0);
+    if (!meta.is_prefix_contiguous) {
+        run_tables(true);   // same tables + the pool mask for the CPU attention fallback
+    }
 }
 
 // Store [M, n_embd_gqa] F32 rows into KV cache tensor at idxs using run-coalesced SDMA transfers!
@@ -4325,42 +4524,14 @@ static void write_kv_rows(ggml_tensor * kv_t, const float * src_f32, const int64
     }
 }
 
-static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
-                          const llama_memory_hybrid_idx * mem_hyb,
-                          const llama_ubatch & ubatch,
-                          const KPoolMeta & km,
-                          const RopeCache & rope,
-                          int il, int M, int P, float eps,
-                          BoBuf & bo_cur_dense_a, PendingCombine & pending, int n_threads) {
-    const std::string p_suf = "_p" + std::to_string(P);
-    auto & k_kvi = eng.kernels.at("w8_qsa_kvi" + p_suf);
-    auto & k_q   = eng.kernels.at("w8_qsa_q"   + p_suf);
-    auto & k_out = eng.kernels.at("w8_out2k"   + p_suf);
-
-    auto & bo_kvi_y = eng.get_bo("qsa_kvi_y",   k_kvi.bo_sizes[2]);
-    auto & bo_q_y   = eng.get_bo("dense_y_big", k_q.bo_sizes[2]);
-    auto & bo_out_a = eng.get_bo("shared_100a", k_out.bo_sizes[0]);
-    auto & bo_out_y = eng.get_bo("out2k_y",     k_out.bo_sizes[2]);
-
-    const double t0 = now_ms();
-
-    // Step 1: Run NPU w8_qsa_kvi (fused K[512]|V[512]|idxQ[512]|idxK[128], ~4.5 ms @ 21.5K!)
-    k_kvi.run.set_arg(0, bo_cur_dense_a.bo);
-    k_kvi.run.set_arg(1, lw.w_qsa_kvi);
-    k_kvi.run.set_arg(2, bo_kvi_y.bo);
-    k_kvi.run.start();
-    if (k_kvi.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
-    invalidate_from_device(bo_kvi_y.ptr, k_kvi.bo_sizes[2], n_threads);
-
-    // Step 2: Launch NPU w8_qsa_q ASYNC (~17 ms @ 21.5K) using SAME bo_cur_dense_a!
-    k_q.run.set_arg(0, bo_cur_dense_a.bo);
-    k_q.run.set_arg(1, lw.w_qsa_q);
-    k_q.run.set_arg(2, bo_q_y.bo);
-    k_q.run.start();
-
-    // OVERLAPPED ON CPU BEHIND NPU w8_qsa_q:
+// QSA K / V / indexer-K from the w8_qsa_kvi output: unpack, K norm + IMRoPE, raw and pooled cache writes
+// (idxQ for the indexer only when want_idxq).
+static void qsa_kvi_unpack_write(FullEngine & eng, const LayerWeights & lw,
+                                 const llama_memory_hybrid_idx * mem_hyb,
+                                 const llama_ubatch & ubatch, const KPoolMeta & km, const RopeCache & rope,
+                                 int il, int M, int P, float eps, const uint8_t * kvi_y, bool want_idxq,
+                                 int n_threads) {
     //   2a. Unpack K, V, idxQ, idxK from w8_qsa_kvi (CH=8, YS=4, NC=2, NW=32) + Norm + IMRoPE!
-    const double t_unp0 = now_ms();
     const DenseYLayout yk(8, 4, 2, P, 32);
     #pragma omp parallel for num_threads(n_threads) schedule(static)
     for (int t = 0; t < M; ++t) {
@@ -4373,22 +4544,22 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
 
         // nc=0, nw=0..15 -> K[512]; nc=0, nw=16..31 -> V[512]
         for (int nw = 0; nw < 16; ++nw) {
-            const uint8_t * pk = yk.ptr(bo_kvi_y.ptr, 0, 0, nw, r_off);
-            const uint8_t * pv = yk.ptr(bo_kvi_y.ptr, 0, 0, 16 + nw, r_off);
+            const uint8_t * pk = yk.ptr(kvi_y, 0, 0, nw, r_off);
+            const uint8_t * pv = yk.ptr(kvi_y, 0, 0, 16 + nw, r_off);
             for (int c8 = 0; c8 < 4; ++c8) {
                 _mm256_storeu_ps(kp + nw * 32 + c8 * 8, decode_bfp8(pk + c8 * 144));
                 _mm256_storeu_ps(vp + nw * 32 + c8 * 8, decode_bfp8(pv + c8 * 144));
             }
         }
         // nc=1, nw=0..15 -> idxQ[512]; nc=1, nw=16..19 -> idxK[128]
-        for (int nw = 0; nw < 16; ++nw) {
-            const uint8_t * pq = yk.ptr(bo_kvi_y.ptr, 0, 1, nw, r_off);
+        for (int nw = 0; nw < (want_idxq ? 16 : 0); ++nw) {
+            const uint8_t * pq = yk.ptr(kvi_y, 0, 1, nw, r_off);
             for (int c8 = 0; c8 < 4; ++c8) {
                 _mm256_storeu_ps(iqp + nw * 32 + c8 * 8, decode_bfp8(pq + c8 * 144));
             }
         }
         for (int nw = 0; nw < 4; ++nw) {
-            const uint8_t * pk = yk.ptr(bo_kvi_y.ptr, 0, 1, 16 + nw, r_off);
+            const uint8_t * pk = yk.ptr(kvi_y, 0, 1, 16 + nw, r_off);
             for (int c8 = 0; c8 < 4; ++c8) {
                 _mm256_storeu_ps(ikp + nw * 32 + c8 * 8, decode_bfp8(pk + c8 * 144));
             }
@@ -4401,7 +4572,7 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
         }
         // idxQ per-head RMSNorm(128) + IMRoPE + convert to BF16 for AVX-512 scoring
         uint16_t * iq_bf = eng.qsa_idxq_bf16.data() + (size_t) t * 512;
-        for (int h = 0; h < 4; ++h) {
+        for (int h = 0; h < (want_idxq ? 4 : 0); ++h) {
             rms_norm_row(iqp + h * 128, lw.idx_q_norm.data(), iqp + h * 128, 128, eps);
             rope.apply_vec(iqp + h * 128, pos);
             f32_to_bf16_row(iqp + h * 128, iq_bf + h * 128, 128);
@@ -4488,6 +4659,51 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
         }
     }
     write_kv_rows(idx_v_t, pooled_new_f32.data(), km.new_pool_rep.data(), n_new, 128, n_threads);
+}
+
+static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
+                          const llama_memory_hybrid_idx * mem_hyb,
+                          const llama_ubatch & ubatch,
+                          const KPoolMeta & km,
+                          const RopeCache & rope,
+                          int il, int M, int P, float eps,
+                          BoBuf & bo_cur_dense_a, PendingCombine & pending, int n_threads) {
+    const std::string p_suf = "_p" + std::to_string(P);
+    auto & k_kvi = eng.kernels.at("w8_qsa_kvi" + p_suf);
+    auto & k_q   = eng.kernels.at("w8_qsa_q"   + p_suf);
+    auto & k_out = eng.kernels.at("w8_out2k"   + p_suf);
+
+    auto & bo_kvi_y = eng.get_bo("qsa_kvi_y",   k_kvi.bo_sizes[2]);
+    auto & bo_q_y   = eng.get_bo("dense_y_big", k_q.bo_sizes[2]);
+    auto & bo_out_a = eng.get_bo("shared_100a", k_out.bo_sizes[0]);
+    auto & bo_out_y = eng.get_bo("out2k_y",     k_out.bo_sizes[2]);
+
+    const double t0 = now_ms();
+
+    // Step 1: Run NPU w8_qsa_kvi (fused K[512]|V[512]|idxQ[512]|idxK[128], ~4.5 ms @ 21.5K!)
+    k_kvi.run.set_arg(0, bo_cur_dense_a.bo);
+    k_kvi.run.set_arg(1, lw.w_qsa_kvi);
+    k_kvi.run.set_arg(2, bo_kvi_y.bo);
+    k_kvi.run.start();
+    if (k_kvi.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    invalidate_from_device(bo_kvi_y.ptr, k_kvi.bo_sizes[2], n_threads);
+
+    // Step 2: Launch NPU w8_qsa_q ASYNC (~17 ms @ 21.5K) using SAME bo_cur_dense_a!
+    k_q.run.set_arg(0, bo_cur_dense_a.bo);
+    k_q.run.set_arg(1, lw.w_qsa_q);
+    k_q.run.set_arg(2, bo_q_y.bo);
+    k_q.run.start();
+
+    // OVERLAPPED ON CPU BEHIND NPU w8_qsa_q:
+    const double t_unp0 = now_ms();
+    qsa_kvi_unpack_write(eng, lw, mem_hyb, ubatch, km, rope, il, M, P, eps, bo_kvi_y.ptr, true, n_threads);
+    ggml_tensor * kv_k    = mem_hyb->get_mem_attn()->get_k_storage(il);
+    ggml_tensor * kv_v    = mem_hyb->get_mem_attn()->get_v_storage(il);
+    ggml_tensor * idx_v_t = mem_hyb->get_mem_idx()->get_v_storage(il);
+    const int n_new  = (int) km.n_new;
+    const int n_kv   = km.is_prefix_contiguous ? km.n_live : (int) km.n_kv;
+    const int n_past = km.n_past;
+    auto & pooled_new_f32 = eng.pooled_new_f32;
     const double t_kvp0 = now_ms();
     eng.stats.qsa_kvi_unpack_ms += (t_kvp0 - t_unp0);
 
@@ -4841,10 +5057,30 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
     const double t1 = now_ms();
     eng.stats.qsa_kvi_q_ms += (t1 - t0);
 
-    // Step 4: Unpack Q [M, 16, 256] + gate [M, 4096] BF16, apply attn_q_norm + IMRoPE!
+    // Step 4: Unpack Q [M, 16, 256] + gate [M, 4096] BF16, apply attn_q_norm + IMRoPE.
+    // The NPU FA path (prefix-contiguous) skips this: Q is decoded, normed and roped inside the hex pack, and the gate
+    // is unpacked while the FA runs (only the FA output step reads it).
     const DenseYLayout yq(8, 4, 8, P, 32);
-    #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int t = 0; t < M; ++t) {
+    const bool fused_q = km.is_prefix_contiguous && eng.qsa_fused_cur != 0;
+    auto unpack_gate = [&]() {
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int t = 0; t < M; ++t) {
+            const size_t r_off = yq.row_off(t);
+            uint16_t * grow = eng.z_bf16.data() + (size_t) t * 4096;
+            alignas(32) float g32[32];
+            for (int qh = 0; qh < 16; ++qh) {
+                const int nc  = qh >> 1;
+                const int nw0 = (qh & 1) * 16;
+                for (int nw = 0; nw < 8; ++nw) {
+                    const uint8_t * pg = yq.ptr(bo_q_y.ptr, 0, nc, nw0 + 8 + nw, r_off);
+                    for (int c8 = 0; c8 < 4; ++c8) _mm256_store_ps(g32 + c8 * 8, decode_bfp8(pg + c8 * 144));
+                    f32_to_bf16_row(g32, grow + qh * 256 + nw * 32, 32);
+                }
+            }
+        }
+    };
+    #pragma omp parallel for num_threads(n_threads) schedule(static) if (!fused_q)
+    for (int t = 0; t < (fused_q ? 0 : M); ++t) {
         const size_t r_off = yq.row_off(t);
         const int32_t pos = ubatch.pos[t];
         float * qrow    = eng.qsa_q_f32.data() + (size_t) t * 4096;
@@ -4916,7 +5152,39 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
                         const int qh  = 2 * c + (r >> 1);
                         const int par = r & 1;
                         const int qb_base = 12 * q_idx + par;
-                        for (int pair = 0; pair < 3; ++pair) {
+                        if (fused_q) {
+                            // decode -> attn_q_norm -> RoPE -> scale -> BFP16, same arithmetic as Step 4 + the pack
+                            const int nc  = qh >> 1;
+                            const int nw0 = (qh & 1) * 16;
+                            alignas(64) float qv[256];
+                            for (int pair = 0; pair < 3; ++pair) {
+                                for (int ab = 0; ab < 2; ++ab) {
+                                    const int qb = qb_base + 4 * pair + 2 * ab;
+                                    for (int rr = 0; rr < 8; ++rr) {
+                                        const int tg = qb * 8 + rr;
+                                        uint8_t * d0 = qhex + ((size_t) pair * 64 + ab) * 72 + rr * 9;
+                                        if (tg < n_past || tg >= n_kv) {
+                                            for (int kb = 0; kb < 32; ++kb) std::memset(d0 + (size_t) kb * 144, 0, 9);
+                                            continue;
+                                        }
+                                        const int t = tg - n_past;
+                                        const size_t r_off = yq.row_off(t);
+                                        for (int nw = 0; nw < 8; ++nw) {
+                                            const uint8_t * pq = yq.ptr(bo_q_y.ptr, 0, nc, nw0 + nw, r_off);
+                                            for (int c8 = 0; c8 < 4; ++c8) {
+                                                _mm256_store_ps(qv + nw * 32 + c8 * 8, decode_bfp8(pq + c8 * 144));
+                                            }
+                                        }
+                                        rms_norm_row(qv, lw.attn_q_norm.data(), qv, 256, eps);
+                                        rope.apply_vec(qv, ubatch.pos[t]);
+                                        for (int kb = 0; kb < 32; ++kb) {
+                                            quant_f32_block8(_mm256_mul_ps(_mm256_load_ps(qv + kb * 8), vqs), d0 + (size_t) kb * 144);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (int pair = 0; pair < 3 && !fused_q; ++pair) {
                             const int qbA = qb_base + 4 * pair;
                             const int qbB = qb_base + 4 * pair + 2;
                             for (int kb = 0; kb < 32; ++kb) {
@@ -5032,6 +5300,7 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
         k_fa.run.set_arg(1, bo_qm.bo);
         k_fa.run.set_arg(2, bo_fo.bo);
         k_fa.run.start();
+        if (fused_q) unpack_gate();   // CPU is idle while the FA runs
         if (k_fa.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
         invalidate_from_device(bo_fo.ptr, k_fa.bo_sizes[2], n_threads);
 
@@ -5264,6 +5533,19 @@ static bool run_layer_qsa(FullEngine & eng, const LayerWeights & lw,
 // Stage 5: 40 FFN Layers (Shared Expert W8 + Stage C Dynamic Capacity-Bucketed Pure-NPU MoE W4!)
 // -----------------------------------------------------------------------------
 
+// Router logits + shared-expert gate from w8_shexp_rtr_gu (V19 ELF) for this call?
+static bool use_npu_router(const FullEngine & eng, const LayerWeights & lw, int P) {
+    int on = get_cfg().rtr_npu;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_RTR_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int a = 0;
+            if (std::fscanf(cf, "%d", &a) == 1) on = a;
+            std::fclose(cf);
+        }
+    }
+    return (on == 2 || (on == 1 && P == 84)) && lw.has_shexp_rtr && eng.kernels.count("w8_shexp_rtr_gu_p" + std::to_string(P));
+}
+
 static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
                           const llama_hparams & hp,
                           int M, int P,
@@ -5273,31 +5555,96 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
                           float * final_f32_out = nullptr) {
     const double t0 = now_ms();
     const std::string p_suf = "_p" + std::to_string(P);
-    auto & k_sgu = eng.kernels.at("w8_shexp_gu" + p_suf);
+    const bool rtr = use_npu_router(eng, lw, P);
+    auto & k_sgu = eng.kernels.at((rtr ? "w8_shexp_rtr_gu" : "w8_shexp_gu") + p_suf);
     auto & k_sdn = eng.kernels.at("w8_shexp_dn" + p_suf);
 
-    auto & bo_sgu_y = eng.get_bo("shexp_gu_y",  k_sgu.bo_sizes[2]);
+    auto & bo_sgu_y = eng.get_bo(rtr ? "shexp_rtr_y" : "shexp_gu_y", k_sgu.bo_sizes[2]);
     auto & bo_sdn_a = eng.get_bo("shared_100a", k_sdn.bo_sizes[0]);
     auto & bo_sdn_y = eng.get_bo("out2k_y",     k_sdn.bo_sizes[2]);
 
     // Step 1: Launch NPU w8_shexp_gu ASYNC!
     k_sgu.run.set_arg(0, bo_cur_dense_a.bo);
-    k_sgu.run.set_arg(1, lw.w_shexp_gu);
+    k_sgu.run.set_arg(1, rtr ? lw.w_shexp_rtr_gu : lw.w_shexp_gu);
     k_sgu.run.set_arg(2, bo_sgu_y.bo);
     k_sgu.run.start();
 
-    // OVERLAPPED ON CPU BEHIND NPU w8_shexp_gu:
-    //   1a. Shared expert sigmoid gate via AVX-512 BF16 dot (ZERO cur_f32 needed!)
+    bool sgu_ready = false;
     eng.shexp_gate.resize((size_t) M);
-    #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int t = 0; t < M; ++t) {
-        eng.shexp_gate[t] = fast_sigmoid(dot_bf16_avx512(
-            eng.cur_bf16.data() + (size_t) t * D_MODEL, lw.shexp_gate_w_bf16.data(), D_MODEL));
-    }
-
-    //   1b. Router GEMM [M, 2048] @ [256, 2048]^T via Zen 5 AVX-512 BF16 + Softmax + Top-8 + Renorm!
     eng.rtr_logits.resize((size_t) M * N_EXP);
-    gemm_bf16_avx512(eng.cur_bf16.data(), lw.router_bf16.data(), eng.rtr_logits.data(), M, N_EXP, D_MODEL, n_threads);
+    if (rtr) {
+        // Router logits (objects 32..39) and shared-expert gate (object 40, row 0) come from the GEMM output.
+        if (k_sgu.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+        invalidate_from_device(bo_sgu_y.ptr, k_sgu.bo_sizes[2], n_threads);
+        sgu_ready = true;
+        const DenseYLayout yr(8, 4, 1, P, 42);
+        const int n_cand = get_cfg().rtr_rescore;
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int t = 0; t < M; ++t) {
+            const size_t ro = yr.row_off(t);
+            float * lg = eng.rtr_logits.data() + (size_t) t * N_EXP;
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t * pr = yr.ptr(bo_sgu_y.ptr, 0, 0, 32 + j, ro);
+                _mm512_storeu_ps(lg + j * 32 +  0, decode_bfp8_16(pr +   0, pr + 144));
+                _mm512_storeu_ps(lg + j * 32 + 16, decode_bfp8_16(pr + 288, pr + 432));
+            }
+            if (n_cand > 0) {
+                const uint16_t * xr = eng.cur_bf16.data() + (size_t) t * D_MODEL;
+                int idx[N_EXP];
+                for (int e = 0; e < N_EXP; ++e) idx[e] = e;
+                if (n_cand < N_EXP) {
+                    std::nth_element(idx, idx + n_cand - 1, idx + N_EXP, [&](int a, int b) { return lg[a] > lg[b]; });
+                }
+                for (int c = 0; c < n_cand; ++c) {
+                    lg[idx[c]] = dot_bf16_avx512(xr, lw.router_bf16.data() + (size_t) idx[c] * D_MODEL, D_MODEL);
+                }
+                eng.shexp_gate[t] = fast_sigmoid(dot_bf16_avx512(xr, lw.shexp_gate_w_bf16.data(), D_MODEL));
+            } else {
+                const uint8_t * pg = yr.ptr(bo_sgu_y.ptr, 0, 0, 40, ro);
+                eng.shexp_gate[t] = fast_sigmoid((float) (int8_t) pg[1] * BFP_EXP_LUT[pg[0]]);
+            }
+        }
+        static const bool rtr_check = std::getenv("LLAMA_XDNA_RTR_CHECK") != nullptr;
+        if (rtr_check) {
+            // Router logits + gate on the CPU as well: top-8 set agreement, logit error, gate error
+            std::vector<float> ref((size_t) M * N_EXP);
+            gemm_bf16_avx512(eng.cur_bf16.data(), lw.router_bf16.data(), ref.data(), M, N_EXP, D_MODEL, n_threads);
+            double sxy = 0, sxx = 0, syy = 0, gerr = 0, gmax = 0;
+            long same = 0, flips_tok = 0;
+            for (int t = 0; t < M; ++t) {
+                const float * a = eng.rtr_logits.data() + (size_t) t * N_EXP;
+                const float * b = ref.data() + (size_t) t * N_EXP;
+                int ia[N_EXP], ib[N_EXP];
+                for (int e = 0; e < N_EXP; ++e) { ia[e] = e; ib[e] = e; sxy += (double) a[e] * b[e]; sxx += (double) a[e] * a[e]; syy += (double) b[e] * b[e]; }
+                std::partial_sort(ia, ia + TOP_K, ia + N_EXP, [&](int x, int y) { return a[x] > a[y] || (a[x] == a[y] && x < y); });
+                std::partial_sort(ib, ib + TOP_K, ib + N_EXP, [&](int x, int y) { return b[x] > b[y] || (b[x] == b[y] && x < y); });
+                int c = 0;
+                for (int i = 0; i < TOP_K; ++i) for (int j = 0; j < TOP_K; ++j) c += ia[i] == ib[j];
+                same += c;
+                flips_tok += c < TOP_K;
+                const float g_ref = fast_sigmoid(dot_bf16_avx512(eng.cur_bf16.data() + (size_t) t * D_MODEL,
+                                                                 lw.shexp_gate_w_bf16.data(), D_MODEL));
+                const double ge = std::fabs((double) g_ref - eng.shexp_gate[t]);
+                gerr += ge; gmax = std::max(gmax, ge);
+            }
+            std::fprintf(stderr, "[RTR-CHECK] M=%d il=%d logit_cos=%.6f top8_same=%.4f tok_flip=%.4f gate_err=%.5f max=%.5f\n",
+                         M, lw.il, sxy / std::sqrt(sxx * syy + 1e-30), (double) same / ((double) M * TOP_K),
+                         (double) flips_tok / M, gerr / M, gmax);
+        }
+    } else {
+        // OVERLAPPED ON CPU BEHIND NPU w8_shexp_gu:
+        //   1a. Shared expert sigmoid gate via AVX-512 BF16 dot (ZERO cur_f32 needed!)
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int t = 0; t < M; ++t) {
+            eng.shexp_gate[t] = fast_sigmoid(dot_bf16_avx512(
+                eng.cur_bf16.data() + (size_t) t * D_MODEL, lw.shexp_gate_w_bf16.data(), D_MODEL));
+        }
+        //   1b. Router GEMM [M, 2048] @ [256, 2048]^T via Zen 5 AVX-512 BF16 + Softmax + Top-8 + Renorm!
+        gemm_bf16_avx512(eng.cur_bf16.data(), lw.router_bf16.data(), eng.rtr_logits.data(), M, N_EXP, D_MODEL, n_threads);
+    }
+    const double t_rtr = now_ms();
+    eng.stats.ffn_rtr_ms += t_rtr - t0;
+    eng.rtr_npu_cur = rtr ? 1 : 0;
 
     eng.top_ids.resize((size_t) M * TOP_K);
     eng.top_ws.resize((size_t) M * TOP_K);
@@ -5351,6 +5698,8 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
         }
     }
 
+    const double t_top = now_ms();
+    eng.stats.ffn_top_ms += t_top - t_rtr;
     const auto & mcfg = get_cfg();
     int moe_sched = mcfg.moe_sched;
     int moe_plan  = mcfg.moe_plan;
@@ -5679,10 +6028,16 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
     }
 
     // Step 2: Wait NPU w8_shexp_gu -> 16-wide AVX-512 SwiGLU -> NT-pack w8_shexp_dn A BO -> Launch NPU w8_shexp_dn ASYNC!
-    if (k_sgu.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
-    invalidate_from_device(bo_sgu_y.ptr, k_sgu.bo_sizes[2], n_threads);
+    const double t_plan = now_ms();
+    eng.stats.ffn_plan_ms += t_plan - t_top;
+    if (!sgu_ready) {
+        if (k_sgu.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+        invalidate_from_device(bo_sgu_y.ptr, k_sgu.bo_sizes[2], n_threads);
+    }
+    const double t_sgu = now_ms();
+    eng.stats.ffn_sgu_wait_ms += t_sgu - t_plan;
     {
-        const DenseYLayout ysgu(8, 4, 1, P, 32);
+        const DenseYLayout ysgu(8, 4, 1, P, rtr ? 42 : 32);
         const size_t tile_b = (size_t) 16 * 16 * 9;
         const size_t a_obj  = (size_t) 4 * tile_b;
         const size_t c_str  = (size_t) P * 4 * a_obj;
@@ -5742,6 +6097,7 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
     k_sdn.run.set_arg(1, lw.w_shexp_dn);
     k_sdn.run.set_arg(2, bo_sdn_y.bo);
     k_sdn.run.start();
+    eng.stats.ffn_swi_ms += now_ms() - t_sgu;
 
     // OVERLAPPED BEHIND NPU w8_shexp_dn: Prepare MoE Bucket 0 (GU weights ONLY — DN weights moved to Phase B!)
     const int n_b = (int) buckets.size();
@@ -6131,6 +6487,7 @@ bool llama_xdna_full_prefill_run(
     mctx_base->apply();
 
     const double t_all0 = now_ms();
+    eng.hn_host_valid = false;
     const FullStats st0 = eng.stats;
     eng.hc_pipe_cur = cfg.hc_pipe;
     eng.moe_flat_bfp_cur = cfg.moe_flat_bfp != 0;
@@ -6140,6 +6497,14 @@ bool llama_xdna_full_prefill_run(
             const int n = std::fscanf(cf, "%d %d", &v, &w);
             if (n >= 1) eng.hc_pipe_cur = v;
             if (n >= 2) eng.moe_flat_bfp_cur = (w != 0);
+            std::fclose(cf);
+        }
+    }
+    eng.qsa_fused_cur = cfg.qsa_fused_q;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_QSA_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int v = 0;
+            if (std::fscanf(cf, "%d", &v) == 1) eng.qsa_fused_cur = v;
             std::fclose(cf);
         }
     }
@@ -6283,7 +6648,10 @@ bool llama_xdna_full_prefill_run(
                             const_cast<xrt::bo &>(lw.w_hc_ffn_down),
                             const_cast<xrt::bo &>(lw.w_hc_ffn_up),
                             const_cast<xrt::bo &>(lw.w_hc_ffn_upgm),
-                            bo_cur_dense_a, pending, CUR_NEED_BF16 | CUR_NEED_XMOE, n_threads)) {
+                            bo_cur_dense_a, pending,
+                            (uint8_t) (CUR_NEED_XMOE | (use_npu_router(eng, lw, P) && cfg.rtr_rescore == 0 &&
+                                                        !std::getenv("LLAMA_XDNA_RTR_CHECK") ? 0u : CUR_NEED_BF16)),
+                            n_threads)) {
                 return false;
             }
             pending = { COMB_NONE, nullptr };
@@ -6349,6 +6717,11 @@ bool llama_xdna_full_prefill_run(
                                     (size_t) bidxs[i] * lctx.h_nextn_dev->nb[1], (size_t) (i1 - i) * row_b);
             i = i1;
         }
+        bool ident = true;
+        for (int t = 0; t < M && ident; ++t) ident = (bidxs[t] == t);
+        eng.hn_host_valid = ident;
+        eng.hn_host_m     = M;
+        eng.hn_host_t     = lctx.h_nextn_dev;
         out_extract_all_idxs = true;
     } else if (lctx.embd_nextn.data && cp.embeddings_nextn && cp.pooling_type == LLAMA_POOLING_TYPE_NONE) {
         if (cp.embeddings_nextn_masked) {
@@ -6474,15 +6847,325 @@ bool llama_xdna_full_prefill_run(
 
     if (cfg.profile) {
         std::fprintf(stderr, "[XDNA-FULL-PREFILL] M=%d (P=%d n_past=%d npu_fa=%d) -> %.1f ms (%.1f tok/s, 0%% GPU)"
-                     " | hc=%.1f (prep=%.1f dn=%.1f mid=%.1f up=%.1f post=%.1f) moe=%.1f | hc_pipe=%d out=%016llx logits=%016llx\n",
+                     " | hc=%.1f (prep=%.1f dn=%.1f mid=%.1f up=%.1f post=%.1f) moe=%.1f | hc_pipe=%d out=%016llx logits=%016llx"
+                     " | shx=%.1f [rtr=%.1f top=%.1f plan=%.1f sgu=%.1f swi=%.1f] rtr_npu=%d"
+                     " gdn=%.1f [qkv=%.1f prep=%.1f wy=%.1f out=%.1f] qsa=%.1f [kvi=%.1f fa=%.1f out=%.1f]"
+                     " emb=%.1f head=%.1f\n",
                      M, P, kmeta.n_past, (int) kmeta.is_prefix_contiguous, t_end - t_all0, M * 1000.0 / (t_end - t_all0),
                      eng.stats.hc_ms - st0.hc_ms, eng.stats.hc_prep_ms - st0.hc_prep_ms,
                      eng.stats.hc_npu_dn_ms - st0.hc_npu_dn_ms, eng.stats.hc_mid_ms - st0.hc_mid_ms,
                      eng.stats.hc_npu_up_ms - st0.hc_npu_up_ms, eng.stats.hc_post_ms - st0.hc_post_ms,
                      (eng.stats.moe_gu_ms + eng.stats.moe_dn_ms) - (st0.moe_gu_ms + st0.moe_dn_ms),
-                     eng.hc_pipe_cur, (unsigned long long) out_hash, (unsigned long long) logits_hash);
+                     eng.hc_pipe_cur, (unsigned long long) out_hash, (unsigned long long) logits_hash,
+                     eng.stats.ffn_shexp_rtr_ms - st0.ffn_shexp_rtr_ms,
+                     eng.stats.ffn_rtr_ms - st0.ffn_rtr_ms, eng.stats.ffn_top_ms - st0.ffn_top_ms,
+                     eng.stats.ffn_plan_ms - st0.ffn_plan_ms, eng.stats.ffn_sgu_wait_ms - st0.ffn_sgu_wait_ms,
+                     eng.stats.ffn_swi_ms - st0.ffn_swi_ms, eng.rtr_npu_cur,
+                     (eng.stats.gdn_qkv_ms + eng.stats.gdn_prep_ms + eng.stats.gdn_wy_ms + eng.stats.gdn_out_ms) -
+                         (st0.gdn_qkv_ms + st0.gdn_prep_ms + st0.gdn_wy_ms + st0.gdn_out_ms),
+                     eng.stats.gdn_qkv_ms - st0.gdn_qkv_ms, eng.stats.gdn_prep_ms - st0.gdn_prep_ms,
+                     eng.stats.gdn_wy_ms - st0.gdn_wy_ms, eng.stats.gdn_out_ms - st0.gdn_out_ms,
+                     (eng.stats.qsa_kvi_q_ms + eng.stats.qsa_fa_ms + eng.stats.qsa_out_ms) -
+                         (st0.qsa_kvi_q_ms + st0.qsa_fa_ms + st0.qsa_out_ms),
+                     eng.stats.qsa_kvi_q_ms - st0.qsa_kvi_q_ms, eng.stats.qsa_fa_ms - st0.qsa_fa_ms,
+                     eng.stats.qsa_out_ms - st0.qsa_out_ms,
+                     eng.stats.emb_ple_ms - st0.emb_ple_ms, eng.stats.head_ms - st0.head_ms);
     }
     return true;
+}
+
+
+bool llama_xdna_mtp_prefill_is_enabled(const llama_model & model, const llama_cparams & cparams, const llama_memory_i * mem,
+                                       bool state_rows, size_t n_embd_state) {
+    const auto & cfg = get_cfg();
+    if (!cfg.enabled || !cfg.mtp_npu) return false;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_MTP_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int on = 1;
+            const int n = std::fscanf(cf, "%d", &on);
+            std::fclose(cf);
+            if (n == 1 && on == 0) return false;
+        }
+    }
+    if (model.arch != LLM_ARCH_QWEN4EXP) return false;
+    const auto & hp = model.hparams;
+    if (hp.n_layer() != N_LAYER || hp.n_embd != D_MODEL || hp.dsv4_hc_mult != HC || hp.hc_low_rank != HC_LR ||
+        hp.n_layer_nextn != 1) {
+        return false;
+    }
+    if (cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP || cparams.embeddings) return false;
+    const auto * mem_hyb = dynamic_cast<const llama_memory_hybrid_idx *>(mem);
+    if (!mem_hyb || !mem_hyb->get_mem_attn() || !mem_hyb->get_mem_idx() || mem_hyb->get_mem_attn()->get_v_trans()) return false;
+    for (auto * r : mem_hyb->get_mem_attn()->get_k_rot()) if (r != nullptr) return false;
+    for (auto * r : mem_hyb->get_mem_attn()->get_v_rot()) if (r != nullptr) return false;
+    if (state_rows) {
+        const ggml_tensor * h = cparams.ctx_state_src ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr;
+        return h && h->type == GGML_TYPE_F32 && h->ne[0] == HC_DIM;
+    }
+    return n_embd_state == (size_t) HC_DIM;
+}
+
+bool llama_xdna_mtp_prefill_run(llama_context & lctx, const llama_ubatch & ubatch, llama_memory_context_i * mctx_base) {
+    const auto & cfg = get_cfg();
+    const int M = (int) ubatch.n_tokens;
+    if (!cfg.enabled || !cfg.mtp_npu || M < (int) cfg.min_m || M > 21504 || ubatch.n_seqs != 1 || ubatch.token == nullptr) {
+        return false;
+    }
+
+    auto * mem_hyb  = dynamic_cast<llama_memory_hybrid_idx *>(lctx.memory.get());
+    auto * mctx_hyb = dynamic_cast<llama_memory_hybrid_idx_context *>(mctx_base);
+    if (!mem_hyb || !mctx_hyb || !mem_hyb->get_mem_attn() || !mem_hyb->get_mem_idx() || !mctx_hyb->get_idx()) {
+        return false;
+    }
+    if (mem_hyb->get_mem_attn()->get_v_trans()) return false;
+    for (auto * r : mem_hyb->get_mem_attn()->get_k_rot()) if (r != nullptr) return false;
+    for (auto * r : mem_hyb->get_mem_attn()->get_v_rot()) if (r != nullptr) return false;
+
+    // h rows: state rows of ctx_state_src's h_nextn device buffer, or host rows
+    const auto & cp = lctx.cparams;
+    const bool has_rows = ubatch.data && !ubatch.data->embd_state_row.empty();
+    const ggml_tensor * h_src = (has_rows && cp.ctx_state_src) ? cp.ctx_state_src->get_h_nextn_dev() : nullptr;
+    if (has_rows) {
+        if (!h_src || h_src->type != GGML_TYPE_F32 || h_src->ne[0] != HC_DIM ||
+            ubatch.data->embd_state_row.size() != (size_t) M) {
+            return false;
+        }
+    } else if (ubatch.embd_state == nullptr) {
+        return false;
+    }
+
+    const auto & model = lctx.model;
+    const auto & hp    = model.hparams;
+    const int il = (int) hp.n_layer();
+    const int P  = select_dense_p(M);
+
+    auto & eng = get_engine();
+    std::lock_guard<std::mutex> lk(eng.mu);
+    if (!eng.ensure_init() || !eng.ensure_weights(model) || !eng.ensure_mtp_weights(model)) {
+        return false;
+    }
+    const std::string p_suf = "_p" + std::to_string(P);
+    if (!eng.kernels.count("w8_qsa_kvi" + p_suf) || !eng.kernels.count("w8_gdn_qkv" + p_suf)) return false;
+
+    mctx_base->apply();
+
+    const double t0 = now_ms();
+    const auto & mw = *eng.mtp;
+    const auto & lw = mw.lw;
+    const auto & wp = *eng.weights;
+    const float eps = hp.f_norm_rms_eps;
+    const int n_threads = cfg.n_threads;
+    eng.hc_pipe_cur = cfg.hc_pipe;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_HC_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int v = 0;
+            if (std::fscanf(cf, "%d", &v) == 1) eng.hc_pipe_cur = v;
+            std::fclose(cf);
+        }
+    }
+
+    eng.res_hc.reserve((size_t) M * HC_DIM * sizeof(uint16_t));
+    eng.inject.resize((size_t) M * HC);
+    eng.cur_f32.resize((size_t) M * D_MODEL);
+    eng.cur_bf16.resize((size_t) M * D_MODEL);
+    eng.qsa_k_f32.resize((size_t) M * 512);
+    eng.qsa_v_f32.resize((size_t) M * 512);
+    eng.qsa_idxq_f32.resize((size_t) M * 512);
+    eng.qsa_idxk_f32.resize((size_t) M * 128);
+    eng.qsa_idxq_bf16.resize((size_t) M * 512);
+    eng.x_bfp_scratch.reserve((size_t) 8 * M * 32 * 9);
+    eng.ple_normed.reserve((size_t) M * HC_DIM * sizeof(float));
+    float * hbuf = reinterpret_cast<float *>(eng.ple_normed.ptr);
+
+    KPoolMeta km;
+    extract_kpool_meta(eng, mctx_hyb, ubatch, km);
+    const llama_rope_params rp = model.get_rope_params(cp, il);
+    int32_t min_pos = ubatch.pos[0], max_pos = ubatch.pos[0];
+    for (int t = 1; t < M; ++t) {
+        min_pos = std::min(min_pos, ubatch.pos[t]);
+        max_pos = std::max(max_pos, ubatch.pos[t]);
+    }
+    for (uint32_t p = 0; p < km.n_new; ++p) {
+        min_pos = std::min(min_pos, km.new_pool_pos[p]);
+        max_pos = std::max(max_pos, km.new_pool_pos[p]);
+    }
+    RopeCache rope;
+    rope.init(rp.n_rot, rp.freq_base, rp.freq_scale, min_pos, max_pos, n_threads);
+
+    // 1. h rows. Token t > 0 reads the h of token t - 1: when the last trunk call left exactly those rows in ple_normed
+    // (checked on two rows against the device), pack them from there; else read the device rows.
+    std::vector<float> row0(HC_DIM);
+    bool host_h = false;
+    if (has_rows && eng.hn_host_valid && eng.hn_host_t == h_src && M - 1 <= eng.hn_host_m) {
+        const int32_t * rows = ubatch.data->embd_state_row.data();
+        bool shift = true;
+        for (int t = 1; t < M && shift; ++t) shift = (rows[t] == t - 1);
+        if (shift) {
+            const size_t row_b = h_src->nb[1];
+            std::vector<float> chk(2 * HC_DIM);
+            const double tg0 = now_ms();
+            ggml_backend_tensor_get(h_src, row0.data(), (size_t) rows[0] * row_b, (size_t) HC_DIM * sizeof(float));
+            const double tg1 = now_ms();
+            ggml_backend_tensor_get(h_src, chk.data(), 0, (size_t) HC_DIM * sizeof(float));
+            const double tg2 = now_ms();
+            ggml_backend_tensor_get(h_src, chk.data() + HC_DIM, (size_t) (M - 2) * row_b, (size_t) HC_DIM * sizeof(float));
+            if (cfg.profile) {
+                std::fprintf(stderr, "[XDNA-MTP-PREFILL] h row reads: %.2f %.2f %.2f ms\n", tg1 - tg0, tg2 - tg1, now_ms() - tg2);
+            }
+            host_h = std::memcmp(chk.data(), hbuf, (size_t) HC_DIM * sizeof(float)) == 0 &&
+                     std::memcmp(chk.data() + HC_DIM, hbuf + (size_t) (M - 2) * HC_DIM, (size_t) HC_DIM * sizeof(float)) == 0;
+        }
+    }
+    if (!host_h) eng.hn_host_valid = false;
+    if (host_h) {
+    } else if (has_rows) {
+        const int32_t * rows = ubatch.data->embd_state_row.data();
+        const size_t row_b = h_src->nb[1];
+        int t = 0;
+        while (t < M) {
+            int t1 = t + 1;
+            while (t1 < M && rows[t1] == rows[t] + (t1 - t)) ++t1;
+            ggml_backend_tensor_get(h_src, hbuf + (size_t) t * HC_DIM, (size_t) rows[t] * row_b, (size_t) (t1 - t) * row_b);
+            t = t1;
+        }
+    } else {
+        std::memcpy(hbuf, ubatch.embd_state, (size_t) M * HC_DIM * sizeof(float));
+    }
+    const double t_h = now_ms();
+
+    // 2. enorm(token embedding) -> cur_f32, hnorm per stream in place
+    {
+        const auto * tr = ggml_get_type_traits(wp.tok_embd_type);
+        GGML_ASSERT(tr && tr->to_float);
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int t = 0; t < M; ++t) {
+            alignas(64) float e[D_MODEL];
+            const uint8_t * er = wp.tok_embd_raw.data() + (size_t) ubatch.token[t] * wp.tok_embd_nb1;
+            if (wp.tok_embd_type == GGML_TYPE_F32) {
+                std::memcpy(e, er, D_MODEL * sizeof(float));
+            } else {
+                tr->to_float(er, e, D_MODEL);
+            }
+            rms_norm_row(e, mw.enorm.data(), eng.cur_f32.data() + (size_t) t * D_MODEL, D_MODEL, eps);
+            for (int s = 0; s < HC && !host_h; ++s) {
+                float * hs = hbuf + (size_t) t * HC_DIM + (size_t) s * D_MODEL;
+                rms_norm_row(hs, mw.hnorm.data() + (size_t) s * D_MODEL, hs, D_MODEL, eps);
+            }
+        }
+    }
+    const double t_norm = now_ms();
+
+    // 3. eh_proj: res_hc_s = W_e enorm(e) + W_h hnorm(h_s), 5 GEMMs of the w8_qsa_kvi shape (K 2048 -> N 2048)
+    auto & k_eh = eng.kernels.at("w8_qsa_kvi" + p_suf);
+    BoBuf * a_bo[2] = { &eng.get_bo("mtp_a0", k_eh.bo_sizes[0]), &eng.get_bo("mtp_a1", k_eh.bo_sizes[0]) };
+    BoBuf * yh_bo[2] = { &eng.get_bo("mtp_yh0", k_eh.bo_sizes[2]), &eng.get_bo("mtp_yh1", k_eh.bo_sizes[2]) };
+    BoBuf & ye_bo = eng.get_bo("mtp_ye", k_eh.bo_sizes[2]);
+    const DenseYLayout yk(8, 4, 2, P, 32);
+    auto launch = [&](BoBuf & a, const xrt::bo & w, BoBuf & y) {
+        k_eh.run.set_arg(0, a.bo);
+        k_eh.run.set_arg(1, w);
+        k_eh.run.set_arg(2, y.bo);
+        k_eh.run.start();
+    };
+    auto finish = [&](BoBuf & y) -> bool {
+        if (k_eh.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+        invalidate_from_device(y.ptr, k_eh.bo_sizes[2], n_threads);
+        return true;
+    };
+    auto combine = [&](int s, const uint8_t * yh) {
+        uint16_t * res = eng.res_hc_ptr();
+        #pragma omp parallel for num_threads(n_threads) schedule(static)
+        for (int t = 0; t < M; ++t) {
+            const size_t ro = yk.row_off(t);
+            uint16_t * dst = res + (size_t) t * HC_DIM + (size_t) s * D_MODEL;
+            for (int nc = 0; nc < 2; ++nc) {
+                for (int nw = 0; nw < 32; ++nw) {
+                    const uint8_t * pe = yk.ptr(ye_bo.ptr, 0, nc, nw, ro);
+                    const uint8_t * ph = yk.ptr(yh, 0, nc, nw, ro);
+                    uint16_t * d = dst + nc * 1024 + nw * 32;
+                    fp16_store16(d,      _mm512_add_ps(decode_bfp8_16(pe,       pe + 144), decode_bfp8_16(ph,       ph + 144)));
+                    fp16_store16(d + 16, _mm512_add_ps(decode_bfp8_16(pe + 288, pe + 432), decode_bfp8_16(ph + 288, ph + 432)));
+                }
+            }
+        }
+    };
+    auto pack_h = [&](int s, uint8_t * dst) {
+        if (host_h) {
+            pack_dense_a_rmsnorm_shift1(row0.data(), hbuf, M, HC_DIM, s * D_MODEL, mw.hnorm.data() + (size_t) s * D_MODEL,
+                                        eps, P, dst, n_threads);
+        } else {
+            pack_dense_a_f32(hbuf, M, HC_DIM, s * D_MODEL, P, 32, 8, dst, n_threads);
+        }
+    };
+    pack_dense_a_f32(eng.cur_f32.data(), M, D_MODEL, 0, P, 32, 8, a_bo[0]->ptr, n_threads);
+    launch(*a_bo[0], mw.w_eh_e, ye_bo);
+    pack_h(0, a_bo[1]->ptr);
+    if (!finish(ye_bo)) return false;
+    for (int s = 0; s < HC; ++s) {
+        launch(*a_bo[(s + 1) & 1], mw.w_eh_h, *yh_bo[s & 1]);
+        if (s + 1 < HC) pack_h(s + 1, a_bo[s & 1]->ptr);
+        if (s > 0) combine(s - 1, yh_bo[(s - 1) & 1]->ptr);
+        if (!finish(*yh_bo[s & 1])) return false;
+    }
+    combine(HC - 1, yh_bo[(HC - 1) & 1]->ptr);
+    const double t_eh = now_ms();
+
+    // 4. attention HC mix -> dense A of the attention input
+    auto & bo_cur_dense_a = eng.get_bo("cur_dense_a", eng.kernels.at("w8_gdn_qkv" + p_suf).bo_sizes[0]);
+    const PendingCombine none = { COMB_NONE, nullptr };
+    if (!run_hc_mix(eng, M, P, eps, lw.hc_attn_norm,
+                    const_cast<xrt::bo &>(lw.w_hc_attn_down), const_cast<xrt::bo &>(lw.w_hc_attn_up),
+                    const_cast<xrt::bo &>(lw.w_hc_attn_upgm), bo_cur_dense_a, none, 0u, n_threads)) {
+        return false;
+    }
+    const double t_hc = now_ms();
+
+    // 5. K / V / indexer-K projection, cache writes
+    auto & k_kvi    = eng.kernels.at("w8_qsa_kvi" + p_suf);
+    auto & bo_kvi_y = eng.get_bo("qsa_kvi_y", k_kvi.bo_sizes[2]);
+    k_kvi.run.set_arg(0, bo_cur_dense_a.bo);
+    k_kvi.run.set_arg(1, lw.w_qsa_kvi);
+    k_kvi.run.set_arg(2, bo_kvi_y.bo);
+    k_kvi.run.start();
+    if (k_kvi.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    invalidate_from_device(bo_kvi_y.ptr, k_kvi.bo_sizes[2], n_threads);
+    qsa_kvi_unpack_write(eng, lw, mem_hyb, ubatch, km, rope, il, M, P, eps, bo_kvi_y.ptr, false, n_threads);
+    const double t_end = now_ms();
+
+    eng.stats.mtp_calls++;
+    eng.stats.mtp_ms += t_end - t0;
+    if (cfg.profile) {
+        std::fprintf(stderr, "[XDNA-MTP-PREFILL] M=%d (P=%d rows=%d host_h=%d) -> %.1f ms | h=%.1f norm=%.1f eh=%.1f hc=%.1f kv=%.1f\n",
+                     M, P, (int) has_rows, (int) host_h, t_end - t0, t_h - t0, t_norm - t_h, t_eh - t_norm, t_hc - t_eh, t_end - t_hc);
+    }
+    return true;
+}
+
+void llama_xdna_mtp_dump_cache(const llama_model & model, const llama_memory_i * mem, uint32_t n_tokens) {
+    const char * pre = std::getenv("LLAMA_XDNA_MTP_DUMP");
+    if (!pre || pre[0] == '\0') return;
+    const auto * mh = dynamic_cast<const llama_memory_hybrid_idx *>(mem);
+    if (!mh || !mh->get_mem_attn()) return;
+    static int n_dump = 0;
+    const int il = (int) model.hparams.n_layer();
+    const ggml_tensor * ts[4] = { mh->get_mem_attn()->get_k_storage(il), mh->get_mem_attn()->get_v_storage(il),
+                                  mh->get_mem_idx() ? mh->get_mem_idx()->get_k_storage(il) : nullptr,
+                                  mh->get_mem_idx() ? mh->get_mem_idx()->get_v_storage(il) : nullptr };
+    const std::string path = std::string(pre) + "." + std::to_string(n_dump++) + ".bin";
+    FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    // per tensor: int64 type, ne0, ne1, nb1, then ne1 rows of nb1 bytes
+    std::fwrite(&n_tokens, sizeof(n_tokens), 1, f);
+    for (const ggml_tensor * t : ts) {
+        int64_t hdr[4] = { t ? (int64_t) t->type : -1, t ? t->ne[0] : 0, t ? t->ne[1] : 0, t ? (int64_t) t->nb[1] : 0 };
+        std::fwrite(hdr, sizeof(hdr), 1, f);
+        if (!t) continue;
+        std::vector<uint8_t> buf(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, buf.data(), 0, buf.size());
+        std::fwrite(buf.data(), 1, buf.size(), f);
+    }
+    std::fclose(f);
+    std::fprintf(stderr, "[XDNA-MTP-PREFILL] dumped blk.%d caches (%u tokens) to %s\n", il, n_tokens, path.c_str());
 }
 
 #endif // GGML_HIP_XDNA_PREFILL

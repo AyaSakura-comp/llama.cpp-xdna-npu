@@ -2304,7 +2304,23 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     }
-    const uint32_t eff_ubatch = xdna_full_elig
+    // MTP drafter catch-up over a prompt: no outputs (so backend samplers do nothing), one sequence, token ids with state
+    bool xdna_mtp_elig = !xdna_full_elig && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP
+        && n_tokens_all >= llama_xdna_full_prefill_min_m() && n_outputs_all == 0
+        && (!loras || loras->empty()) && !has_embd_row && batch_inp.n_embd == 0;
+    if (xdna_mtp_elig) {
+        const bool st_rows = has_state_row;
+        const llama_seq_id s0 = batch_inp.tokens[0].seq_ids.empty() ? 0 : *batch_inp.tokens[0].seq_ids.begin();
+        for (const auto & tok : batch_inp.tokens) {
+            if (tok.seq_ids.size() > 1 || (!tok.seq_ids.empty() && *tok.seq_ids.begin() != s0) || tok.id == LLAMA_TOKEN_NULL ||
+                (tok.state_row >= 0) != st_rows || (!st_rows && !tok.has_state)) {
+                xdna_mtp_elig = false;
+                break;
+            }
+        }
+        xdna_mtp_elig = xdna_mtp_elig && llama_xdna_mtp_prefill_is_enabled(model, cparams, memory.get(), st_rows, batch_inp.n_embd_state);
+    }
+    const uint32_t eff_ubatch = (xdna_full_elig || xdna_mtp_elig)
         ? std::max<uint32_t>(cparams.n_ubatch, llama_xdna_full_prefill_max_ubatch())
         : cparams.n_ubatch;
 #else
@@ -2437,6 +2453,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 continue;
             }
             GGML_ASSERT(ubatch.n_tokens <= cparams.n_ubatch && "XDNA full prefill failed on expanded ubatch > n_ubatch");
+        }
+        if (xdna_mtp_elig && ubatch.n_tokens >= llama_xdna_full_prefill_min_m() && ubatch.n_seqs == 1 && n_outputs == 0) {
+            if (llama_xdna_mtp_prefill_run(*this, ubatch, mctx.get())) {
+                n_tokens_prev += ubatch.n_tokens;
+                continue;
+            }
+            GGML_ASSERT(ubatch.n_tokens <= cparams.n_ubatch && "XDNA MTP prefill failed on expanded ubatch > n_ubatch");
         }
 #endif
 
@@ -2685,6 +2708,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             }
         }
     }
+
+#ifdef GGML_HIP_XDNA_PREFILL
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && n_tokens_all >= llama_xdna_full_prefill_min_m()) {
+        llama_xdna_mtp_dump_cache(model, memory.get(), n_tokens_all);
+    }
+#endif
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();

@@ -127,6 +127,10 @@ struct llama_context {
             int64_t n_tokens_prev,
             bool write_h_nextn,
             bool & out_extract_all_idxs);
+    friend bool llama_xdna_mtp_prefill_run(
+            llama_context & lctx,
+            const llama_ubatch & ubatch,
+            llama_memory_context_i * mctx);
 #endif
 
     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
