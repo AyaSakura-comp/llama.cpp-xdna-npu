@@ -78,6 +78,9 @@ static constexpr int HC_DIM   = 8192;
 static constexpr int HC_LR    = 256;
 static constexpr int N_EXP    = 256;
 static constexpr int TOP_K    = 8;
+// Bytes of one staged MoE DN row (2,048 values): BFP16 = 64 groups of 4 blocks (9 B each) in value order.
+static constexpr size_t MOE_ROW_BFP_B  = (size_t) 64 * 36;  // 2,304 B
+static constexpr size_t MOE_ROW_BF16_B = (size_t) 2048 * 2; // 4,096 B
 static constexpr float LOG2E  = 1.4426950408889634f;
 
 static double now_ms() {
@@ -745,6 +748,11 @@ struct AlignedBuf {
         }
         sz = bytes;
     }
+    // Grow-only: keep a larger (already touched) buffer instead of freeing it and faulting in a new one.
+    void reserve(size_t bytes) {
+        if (ptr && sz >= bytes) return;
+        alloc(bytes);
+    }
 };
 
 // -----------------------------------------------------------------------------
@@ -771,6 +779,11 @@ struct FullCfg {
     // MoE bucket planner: 0 = V16 tier ladder, 2 = split experts in full chunks + DP over tiers with the NPU cost model,
     // 3 = planner 2 + launch order that hides the first bucket's prep (default)
     int moe_plan = 3;
+    // HC step: 0 = one run over all tokens, 1 = 3 token chunks on the P = 32 kernels, the CPU steps of one chunk overlap the NPU runs of another (P = 84 calls with more than 64 passes; same results as 0). LLAMA_XDNA_HC_PIPE=0 turns it off.
+    int hc_pipe = 1;
+    // MoE DN rows staged for the combine: 0 = BF16 (4,096 B per row), 1 = the NPU BFP16 blocks (2,304 B per row).
+    // Both hold the same values (BFP16 -> BF16 is exact), so the combine results are the same. LLAMA_XDNA_MOE_FLAT_BFP=0 turns it off.
+    int moe_flat_bfp = 1;
 };
 
 static const FullCfg & get_cfg() {
@@ -813,6 +826,12 @@ static const FullCfg & get_cfg() {
         }
         if (const char * v = std::getenv("LLAMA_XDNA_MOE_PLAN"); v && v[0] != '\0') {
             cfg.moe_plan = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_HC_PIPE"); v && v[0] != '\0') {
+            cfg.hc_pipe = std::atoi(v);
+        }
+        if (const char * v = std::getenv("LLAMA_XDNA_MOE_FLAT_BFP"); v && v[0] != '\0') {
+            cfg.moe_flat_bfp = std::atoi(v);
         }
         const char * home = std::getenv("HOME");
         std::string hdir = home ? std::string(home) : std::string("/home/chihmin");
@@ -1181,6 +1200,9 @@ struct FullEngine {
     std::unordered_map<std::string, BoBuf>      scratch_bos;
     std::unique_ptr<ModelWeightPack>            weights;
     FullStats stats;
+    int hc_pipe_zero_m = -1; // M for which the padded tiles of the HC chunk A buffers hold zeros
+    int hc_pipe_cur    = 0;  // HC mode of the current call (cfg.hc_pipe or LLAMA_XDNA_HC_CTL)
+    bool moe_flat_bfp_cur = false; // moe_y_flat row format of the current call (cfg.moe_flat_bfp or LLAMA_XDNA_HC_CTL)
 
     // Reusable host scratch buffers (grown on demand, zero per-call heap churn!)
     AlignedBuf            res_hc;        // [M, 8192] FP16 (2x less DRAM bandwidth across 80 HC adds; Layer 39 flushes directly to FP32 ple_normed!)
@@ -1632,6 +1654,16 @@ struct FullEngine {
                 pre_bo("hcu_a",       kernels.at("w8_hc_up" + ps).bo_sizes[0]);
                 pre_bo("shared_198b", kernels.at("w8_hc_up" + ps).bo_sizes[2]);
             }
+            if (cfg.hc_pipe && ps == "_p84" && kernels.count("w8_hc_down_p32") && kernels.count("w8_hc_up_p32")) {
+                const auto & sd = kernels.at("w8_hc_down_p32").bo_sizes;
+                const auto & su = kernels.at("w8_hc_up_p32").bo_sizes;
+                for (int k = 0; k < 3; ++k) pre_bo("hcp_a" + std::to_string(k), sd[0]);
+                for (int k = 0; k < 2; ++k) {
+                    pre_bo("hcp_dy" + std::to_string(k), sd[2]);
+                    pre_bo("hcp_ua" + std::to_string(k), su[0]);
+                    pre_bo("hcp_uy" + std::to_string(k), su[2]);
+                }
+            }
             if (kernels.count("w8_gdn_qkv" + ps)) pre_bo("dense_y_big", kernels.at("w8_gdn_qkv" + ps).bo_sizes[2]);
             if (kernels.count("w8_qsa_kvi" + ps)) pre_bo("qsa_kvi_y",   kernels.at("w8_qsa_kvi" + ps).bo_sizes[2]);
             if (kernels.count("w8_out2k"   + ps)) {
@@ -1670,7 +1702,7 @@ struct FullEngine {
 
             // Pre-touch large persistent host buffers in parallel (eliminates first-call Linux page-fault storm!)
             res_hc.alloc((size_t) max_m * HC_DIM * sizeof(uint16_t));
-            moe_y_flat.alloc((size_t) max_m * TOP_K * D_MODEL * sizeof(uint16_t));
+            moe_y_flat.alloc((size_t) max_m * TOP_K * (cfg.moe_flat_bfp ? MOE_ROW_BFP_B : MOE_ROW_BF16_B));
             ple_normed.alloc((size_t) max_m * HC_DIM * sizeof(float));
             ple_val.alloc((size_t) max_m * D_MODEL * sizeof(float));
             x_bfp_scratch.alloc((size_t) 8 * max_m * 32 * 9);
@@ -2024,7 +2056,7 @@ static void unpack_moe_dn_to_flat(const uint8_t * md_y,
                                   const int32_t * tslots,
                                   const int * exp_lens, int nj,
                                   uint8_t * moe_y_flat_u8,
-                                  int NC, int RP, int P, int n_threads) {
+                                  int NC, int RP, int P, int n_threads, bool bfp_rows = false) {
     const int n_pairs = RP / 2;
     const int rows_per_p = 32 * RP;
     const int cap = P * rows_per_p;
@@ -2039,6 +2071,7 @@ static void unpack_moe_dn_to_flat(const uint8_t * md_y,
     #pragma omp parallel num_threads(n_threads)
     {
         alignas(64) uint16_t blk16[16][D_MODEL];
+        uint8_t (*blk8)[MOE_ROW_BFP_B] = reinterpret_cast<uint8_t (*)[MOE_ROW_BFP_B]>(&blk16[0][0]);
         #pragma omp for collapse(2) schedule(dynamic, 1)
         for (int e = 0; e < nj; ++e) {
             for (int p = 0; p < P; ++p) {
@@ -2057,6 +2090,29 @@ static void unpack_moe_dn_to_flat(const uint8_t * md_y,
                         if (pp_row0 >= elen) break;
                         const int r_lim = std::min(16, elen - pp_row0);
                         const size_t pp_off = ep_off + (size_t) pp * pair_bytes;
+                        if (bfp_rows) {
+                            // Copy the 4 blocks of each 32-value group in value order: d0..+7, +8..15, +16..23, +24..31.
+                            for (int nt_i = 0; nt_i < 2; ++nt_i) {
+                                const uint8_t * base_nt = md_y + (size_t) nt_i * nt_bytes + pp_off;
+                                for (int nw = 0; nw < 32; ++nw) {
+                                    const uint8_t * bp = base_nt + (size_t) nw * nw_bytes;
+                                    const size_t go = (size_t) (nt_i * 32 + nw) * 36;
+                                    for (int r = 0; r < r_lim; ++r) {
+                                        const uint8_t * p0 = bp + (size_t) (r >> 3) * 72 + (size_t) (r & 7) * 9;
+                                        uint8_t * dg = blk8[r] + go;
+                                        copy9(dg +  0, p0 +   0);
+                                        copy9(dg +  9, p0 + 288);
+                                        copy9(dg + 18, p0 + 144);
+                                        copy9(dg + 27, p0 + 432);
+                                    }
+                                }
+                            }
+                            for (int r = 0; r < r_lim; ++r) {
+                                const int32_t slot = eslots[pp_row0 + r];
+                                stream_copy_64_cpu(moe_y_flat_u8 + (size_t) slot * MOE_ROW_BFP_B, blk8[r], MOE_ROW_BFP_B);
+                            }
+                            continue;
+                        }
                         for (int nt_i = 0; nt_i < 2; ++nt_i) {
                             const uint8_t * base_nt = md_y + (size_t) nt_i * nt_bytes + pp_off;
                             const int d_nt = nt_i * 1024;
@@ -2179,50 +2235,57 @@ struct PendingCombine {
 static constexpr uint8_t CUR_NEED_BF16 = 1u;
 static constexpr uint8_t CUR_NEED_XMOE = 2u;
 
-static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
-                       const std::vector<float> & w_norm,
-                       xrt::bo & w_down, xrt::bo & w_up,
-                       BoBuf & bo_cur_dense_a,
-                       const PendingCombine & comb,
-                       uint8_t cur_flags,
-                       int n_threads) {
-    const double t0 = now_ms();
-    const std::string p_suf = "_p" + std::to_string(P);
-    auto & k_dn = eng.kernels.at("w8_hc_down" + p_suf);
-    auto & k_up = eng.kernels.at("w8_hc_up"   + p_suf);
+// Buffers of one HC token chunk. The chunk covers passes [p0, p0 + pc) of the P-pass dense layout.
+// The w8_hc kernels of the chunk run with P = pc on these buffers.
+struct HcChunk {
+    int       p0    = 0;
+    int       pc    = 0;
+    uint8_t * hcd_a = nullptr; // w8_hc_down A: BFP16 xn, [s][c][pc][rcore][rp][tile]
+    uint8_t * hcd_y = nullptr; // w8_hc_down Y: split-K partials of lo | inject
+    uint8_t * hcu_a = nullptr; // w8_hc_up A: BFP16 silu(lo)
+    uint8_t * hcu_y = nullptr; // w8_hc_up Y: gates
+};
 
-    auto & bo_hcd_a = eng.get_bo("shared_198a", k_dn.bo_sizes[0]);
-    auto & bo_hcd_y = eng.get_bo("hcd_y",       k_dn.bo_sizes[2]);
-    auto & bo_hcu_a = eng.get_bo("hcu_a",       k_up.bo_sizes[0]);
-    auto & bo_hcu_y = eng.get_bo("shared_198b", k_up.bo_sizes[2]);
+static constexpr size_t HC_TILE_B    = (size_t) 32 * 16 * 9; // 4,608 B
+static constexpr size_t HC_A_OBJ     = (size_t) 4 * HC_TILE_B;
+static constexpr size_t HC_UP_TILE_B = (size_t) 8 * 16 * 9;  // 1,152 B
+static constexpr size_t HC_UP_A_OBJ  = (size_t) 4 * HC_UP_TILE_B;
 
-    // Step 1: Fused [OUT2K or MOE_FLAT hc_combine into FP32 res_hc] + grouped_rms_norm -> NT-pack bo_hcd_a!
-    const size_t tile_bytes   = (size_t) 32 * 16 * 9; // 4,608 B
-    const size_t a_obj        = (size_t) 4 * tile_bytes;
-    const size_t col_stride   = (size_t) P * 4 * a_obj;
+// HC step 1: pending combine into FP16 res_hc + grouped RMS norm -> BFP16 xn in the w8_hc_down A buffer.
+// Tiles [ti0, ti1) of the chunk. P is the pass count of the block outputs. zero_pad = false skips padded tiles.
+static void hc_step_prep(FullEngine & eng, int M, int P, float eps, const std::vector<float> & w_norm,
+                         const PendingCombine & comb, const HcChunk & ch, int ti0, int ti1,
+                         bool zero_pad, int n_threads) {
+    const size_t tile_bytes   = HC_TILE_B;
+    const size_t a_obj        = HC_A_OBJ;
+    const size_t col_stride   = (size_t) ch.pc * 4 * a_obj;
     const size_t stream_bytes = (size_t) 8 * col_stride;
-    const int n_tiles = P * 16;
     const DenseYLayout yo(8, 4, 4, P, 32);
     const DenseYLayout ysd(4, 2, 1, P, 32);
     uint16_t * res_hc_base = eng.res_hc_ptr();
     const uint16_t * moe_flat_base = eng.moe_y_flat_ptr();
+    const bool flat_bfp = eng.moe_flat_bfp_cur;
+    uint8_t * hcd_a = ch.hcd_a;
 
     #pragma omp parallel num_threads(n_threads)
     {
         #pragma omp for schedule(static)
-        for (int ti = 0; ti < n_tiles; ++ti) {
-            const int p     = ti >> 4;
+        for (int ti = ti0; ti < ti1; ++ti) {
+            const int pl    = ti >> 4;
+            const int p     = ch.p0 + pl;
             const int rcore = (ti >> 2) & 3;
             const int rp    = ti & 3;
             const int m_base = p * 256 + rcore * 64 + rp * 16;
-            const size_t off_in_col = ((size_t) p * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
+            const size_t off_in_col = ((size_t) pl * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
             alignas(64) uint8_t tile[4608];
 
             if (m_base >= M) {
-                for (int s = 0; s < 4; ++s) {
-                    uint8_t * s_base = bo_hcd_a.ptr + (size_t) s * stream_bytes;
-                    for (int c = 0; c < 8; ++c) {
-                        stream_zero_64(s_base + (size_t) c * col_stride + off_in_col, tile_bytes);
+                if (zero_pad) {
+                    for (int s = 0; s < 4; ++s) {
+                        uint8_t * s_base = hcd_a + (size_t) s * stream_bytes;
+                        for (int c = 0; c < 8; ++c) {
+                            stream_zero_64(s_base + (size_t) c * col_stride + off_in_col, tile_bytes);
+                        }
                     }
                 }
                 continue;
@@ -2277,6 +2340,23 @@ static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
                         const __m512 w4 = _mm512_set1_ps(ws[4]), w5 = _mm512_set1_ps(ws[5]);
                         const __m512 w6 = _mm512_set1_ps(ws[6]), w7 = _mm512_set1_ps(ws[7]);
                         float * cb = comb_blk[r];
+                        if (flat_bfp) {
+                            const uint8_t * yb = reinterpret_cast<const uint8_t *>(moe_flat_base) + (size_t) t * TOP_K * MOE_ROW_BFP_B;
+                            for (int d = 0; d < D_MODEL; d += 16) {
+                                const size_t o = (size_t) (d >> 5) * 36 + (size_t) ((d >> 4) & 1) * 18;
+                                __m512 acc = _mm512_load_ps(cb + d);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 0 * MOE_ROW_BFP_B + o, yb + 0 * MOE_ROW_BFP_B + o + 9), w0, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 1 * MOE_ROW_BFP_B + o, yb + 1 * MOE_ROW_BFP_B + o + 9), w1, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 2 * MOE_ROW_BFP_B + o, yb + 2 * MOE_ROW_BFP_B + o + 9), w2, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 3 * MOE_ROW_BFP_B + o, yb + 3 * MOE_ROW_BFP_B + o + 9), w3, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 4 * MOE_ROW_BFP_B + o, yb + 4 * MOE_ROW_BFP_B + o + 9), w4, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 5 * MOE_ROW_BFP_B + o, yb + 5 * MOE_ROW_BFP_B + o + 9), w5, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 6 * MOE_ROW_BFP_B + o, yb + 6 * MOE_ROW_BFP_B + o + 9), w6, acc);
+                                acc = _mm512_fmadd_ps(decode_bfp8_16(yb + 7 * MOE_ROW_BFP_B + o, yb + 7 * MOE_ROW_BFP_B + o + 9), w7, acc);
+                                _mm512_store_ps(cb + d, acc);
+                            }
+                            continue;
+                        }
                         for (int d = 0; d < D_MODEL; d += 16) {
                             __m512 acc = _mm512_load_ps(cb + d);
                             acc = _mm512_fmadd_ps(bf16_load16(ym0 + 0 * D_MODEL + d), w0, acc);
@@ -2321,7 +2401,7 @@ static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
                         rms_norm_row_fp16(res_hc_base + (size_t) t * HC_DIM + s * D_MODEL, ws, xn_blk[r], D_MODEL, eps);
                     }
                 }
-                uint8_t * s_base = bo_hcd_a.ptr + (size_t) s * stream_bytes;
+                uint8_t * s_base = hcd_a + (size_t) s * stream_bytes;
                 for (int c = 0; c < 8; ++c) {
                     if (r_lim < 16) std::memset(tile, 0, tile_bytes);
                     const int c_off = c * 256;
@@ -2340,49 +2420,43 @@ static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
         }
         _mm_sfence();
     }
-    const double t1 = now_ms();
-    eng.stats.hc_prep_ms += (t1 - t0);
+}
 
-    // Step 2: Run NPU w8_hc_down + 16T clflushopt invalidation
-    k_dn.run.set_arg(0, bo_hcd_a.bo);
-    k_dn.run.set_arg(1, w_down);
-    k_dn.run.set_arg(2, bo_hcd_y.bo);
-    k_dn.run.start();
-    if (k_dn.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
-    invalidate_from_device(bo_hcd_y.ptr, k_dn.bo_sizes[2], n_threads);
-    const double t2 = now_ms();
-    eng.stats.hc_npu_dn_ms += (t2 - t1);
-
-    // Step 3: Sum 4 streams * 0.25 -> inject[M, 4] + 16-wide AVX-512 silu(lo[M, 256]) NT-packed into w8_hc_up A BO!
-    const DenseYLayout yd(8, 4, 4, P, 9);
-    const size_t up_tile_b  = (size_t) 8 * 16 * 9; // 1,152 B
-    const size_t up_a_obj   = (size_t) 4 * up_tile_b;
-    const size_t up_cstride = (size_t) P * 4 * up_a_obj;
+// HC step 3: sum the 4 split-K partials * 0.25 -> inject[M, 4] + silu(lo[M, 256]) -> BFP16 w8_hc_up A
+// (written to both column halves). Tiles [ti0, ti1) of the chunk.
+static void hc_step_mid(FullEngine & eng, int M, const HcChunk & ch, int ti0, int ti1, int n_threads) {
+    const DenseYLayout yd(8, 4, 4, ch.pc, 9);
+    const size_t up_tile_b  = HC_UP_TILE_B;
+    const size_t up_a_obj   = HC_UP_A_OBJ;
+    const size_t up_cstride = (size_t) ch.pc * 4 * up_a_obj;
+    const uint8_t * hcd_y = ch.hcd_y;
+    uint8_t * hcu_a = ch.hcu_a;
 
     #pragma omp parallel num_threads(n_threads)
     {
         #pragma omp for schedule(static)
-        for (int ti = 0; ti < n_tiles; ++ti) {
-            const int p     = ti >> 4;
+        for (int ti = ti0; ti < ti1; ++ti) {
+            const int pl    = ti >> 4;
+            const int p     = ch.p0 + pl;
             const int rcore = (ti >> 2) & 3;
             const int rp    = ti & 3;
             const int m_base = p * 256 + rcore * 64 + rp * 16;
-            const size_t off_in_col = ((size_t) p * 4 + rcore) * up_a_obj + (size_t) rp * up_tile_b;
+            const size_t off_in_col = ((size_t) pl * 4 + rcore) * up_a_obj + (size_t) rp * up_tile_b;
 
             if (m_base >= M) {
                 for (int c = 0; c < 8; ++c) {
-                    stream_zero_64(bo_hcu_a.ptr + (size_t) c * up_cstride + off_in_col, up_tile_b);
+                    stream_zero_64(hcu_a + (size_t) c * up_cstride + off_in_col, up_tile_b);
                 }
                 continue;
             }
             const int r_lim = std::min(16, M - m_base);
-            const size_t t_off = yd.tile_off(p, rcore, rp);
+            const size_t t_off = yd.tile_off(pl, rcore, rp);
             alignas(64) float lo_blk[16][256];
             for (int nw = 0; nw < 8; ++nw) {
-                const uint8_t * b0 = yd.ptr(bo_hcd_y.ptr, 0, 0, nw, t_off);
-                const uint8_t * b1 = yd.ptr(bo_hcd_y.ptr, 0, 1, nw, t_off);
-                const uint8_t * b2 = yd.ptr(bo_hcd_y.ptr, 0, 2, nw, t_off);
-                const uint8_t * b3 = yd.ptr(bo_hcd_y.ptr, 0, 3, nw, t_off);
+                const uint8_t * b0 = yd.ptr(hcd_y, 0, 0, nw, t_off);
+                const uint8_t * b1 = yd.ptr(hcd_y, 0, 1, nw, t_off);
+                const uint8_t * b2 = yd.ptr(hcd_y, 0, 2, nw, t_off);
+                const uint8_t * b3 = yd.ptr(hcd_y, 0, 3, nw, t_off);
                 for (int r = 0; r < r_lim; ++r) {
                     const size_t ro = (size_t) (r >> 3) * 72 + (size_t) (r & 7) * 9;
                     __m256 a0 = fmadd_bfp8(fmadd_bfp8(fmadd_bfp8(fmadd_bfp8(_mm256_setzero_ps(), b0 + ro +   0, 0.25f), b1 + ro +   0, 0.25f), b2 + ro +   0, 0.25f), b3 + ro +   0, 0.25f);
@@ -2396,10 +2470,10 @@ static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
                 }
             }
             {
-                const uint8_t * b0 = yd.ptr(bo_hcd_y.ptr, 0, 0, 8, t_off);
-                const uint8_t * b1 = yd.ptr(bo_hcd_y.ptr, 0, 1, 8, t_off);
-                const uint8_t * b2 = yd.ptr(bo_hcd_y.ptr, 0, 2, 8, t_off);
-                const uint8_t * b3 = yd.ptr(bo_hcd_y.ptr, 0, 3, 8, t_off);
+                const uint8_t * b0 = yd.ptr(hcd_y, 0, 0, 8, t_off);
+                const uint8_t * b1 = yd.ptr(hcd_y, 0, 1, 8, t_off);
+                const uint8_t * b2 = yd.ptr(hcd_y, 0, 2, 8, t_off);
+                const uint8_t * b3 = yd.ptr(hcd_y, 0, 3, 8, t_off);
                 for (int r = 0; r < r_lim; ++r) {
                     const size_t ro = (size_t) (r >> 3) * 72 + (size_t) (r & 7) * 9;
                     __m256 inj = fmadd_bfp8(fmadd_bfp8(fmadd_bfp8(fmadd_bfp8(_mm256_setzero_ps(), b0 + ro, 0.25f), b1 + ro, 0.25f), b2 + ro, 0.25f), b3 + ro, 0.25f);
@@ -2419,70 +2493,73 @@ static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
                         quant_f32_block8(_mm256_loadu_ps(lo_blk[r] + k0), dk + r * 9);
                     }
                 }
-                uint8_t * d0 = bo_hcu_a.ptr + (size_t) c * up_cstride + off_in_col;
-                uint8_t * d1 = bo_hcu_a.ptr + (size_t) (c + 4) * up_cstride + off_in_col;
+                uint8_t * d0 = hcu_a + (size_t) c * up_cstride + off_in_col;
+                uint8_t * d1 = hcu_a + (size_t) (c + 4) * up_cstride + off_in_col;
                 stream_copy_64_dup(d0, d1, tile, up_tile_b);
             }
         }
         _mm_sfence();
     }
-    const double t3 = now_ms();
-    eng.stats.hc_mid_ms += (t3 - t2);
+}
 
-    // Step 4: Run NPU w8_hc_up
-    k_up.run.set_arg(0, bo_hcu_a.bo);
-    k_up.run.set_arg(1, w_up);
-    k_up.run.set_arg(2, bo_hcu_y.bo);
-    k_up.run.start();
-    if (k_up.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
-    invalidate_from_device(bo_hcu_y.ptr, k_up.bo_sizes[2], n_threads);
-    const double t4 = now_ms();
-    eng.stats.hc_npu_up_ms += (t4 - t3);
-
-    // Step 5: Fused gated_mean(bo_hcd_a, fast_sigmoid_avx512(bo_hcu_y)) using 16-wide decode_bfp8_16 + per-thread sfence!
-    const DenseYLayout yu(4, 2, 4, P, 32);
+// HC step 5: gated mean 0.25 * sum_s xn_s * sigmoid(gate_s) -> BFP16 dense A of the next op (P-pass layout),
+// plus the BF16 copy (router) and the token-major BFP16 copy (MoE gather) when cur_flags asks. Tiles [ti0, ti1).
+static void hc_step_post(FullEngine & eng, int M, int P, const HcChunk & ch, uint8_t * cur_a,
+                         uint8_t cur_flags, int ti0, int ti1, int n_threads) {
+    const size_t tile_bytes   = HC_TILE_B;
+    const size_t a_obj        = HC_A_OBJ;
+    const size_t col_stride   = (size_t) ch.pc * 4 * a_obj;
+    const size_t stream_bytes = (size_t) 8 * col_stride;
+    const size_t cur_cstride  = (size_t) P * 4 * a_obj;
+    const DenseYLayout yu(4, 2, 4, ch.pc, 32);
     const __m512 vqtr = _mm512_set1_ps(0.25f);
     const bool need_bf16 = (cur_flags & CUR_NEED_BF16) != 0;
     const bool need_xmoe = (cur_flags & CUR_NEED_XMOE) != 0;
     static constexpr size_t TOK_COL_BYTES = 32 * 9;
+    const uint8_t * hcd_a = ch.hcd_a;
+    const uint8_t * hcu_y = ch.hcu_y;
 
     #pragma omp parallel num_threads(n_threads)
     {
         #pragma omp for schedule(static)
-        for (int ti = 0; ti < n_tiles; ++ti) {
-            const int p     = ti >> 4;
+        for (int ti = ti0; ti < ti1; ++ti) {
+            const int pl    = ti >> 4;
+            const int p     = ch.p0 + pl;
             const int rcore = (ti >> 2) & 3;
             const int rp    = ti & 3;
             const int m_base = p * 256 + rcore * 64 + rp * 16;
-            const size_t off_in_col = ((size_t) p * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
+            const size_t off_in_col = ((size_t) pl * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
+            const size_t cur_off    = ((size_t) p  * 4 + rcore) * a_obj + (size_t) rp * tile_bytes;
 
             if (m_base >= M) {
-                for (int c = 0; c < 8; ++c) {
-                    stream_zero_64(bo_cur_dense_a.ptr + (size_t) c * col_stride + off_in_col, tile_bytes);
+                if (p < P) {
+                    for (int c = 0; c < 8; ++c) {
+                        stream_zero_64(cur_a + (size_t) c * cur_cstride + cur_off, tile_bytes);
+                    }
                 }
                 continue;
             }
             const int r_lim = std::min(16, M - m_base);
-            const size_t t_off = yu.tile_off(p, rcore, rp);
+            const size_t t_off = yu.tile_off(pl, rcore, rp);
             alignas(64) uint8_t tile[4608];
 
             for (int c = 0; c < 8; ++c) {
                 const int half = c >> 2;
                 const int nw0  = (c & 3) * 8;
-                const uint8_t * x_s0 = bo_hcd_a.ptr + 0 * stream_bytes + (size_t) c * col_stride + off_in_col;
-                const uint8_t * x_s1 = bo_hcd_a.ptr + 1 * stream_bytes + (size_t) c * col_stride + off_in_col;
-                const uint8_t * x_s2 = bo_hcd_a.ptr + 2 * stream_bytes + (size_t) c * col_stride + off_in_col;
-                const uint8_t * x_s3 = bo_hcd_a.ptr + 3 * stream_bytes + (size_t) c * col_stride + off_in_col;
+                const uint8_t * x_s0 = hcd_a + 0 * stream_bytes + (size_t) c * col_stride + off_in_col;
+                const uint8_t * x_s1 = hcd_a + 1 * stream_bytes + (size_t) c * col_stride + off_in_col;
+                const uint8_t * x_s2 = hcd_a + 2 * stream_bytes + (size_t) c * col_stride + off_in_col;
+                const uint8_t * x_s3 = hcd_a + 3 * stream_bytes + (size_t) c * col_stride + off_in_col;
                 uint8_t * xm_c = need_xmoe ? (eng.x_bfp_scratch.ptr + (size_t) c * M * TOK_COL_BYTES) : nullptr;
                 if (r_lim < 16) std::memset(tile, 0, tile_bytes);
 
                 for (int nws = 0; nws < 8; ++nws) {
                     const int nw = nw0 + nws;
                     const int d0 = half * 1024 + nw * 32;
-                    const uint8_t * g_s0 = yu.ptr(bo_hcu_y.ptr, 0, 0 + half, nw, t_off);
-                    const uint8_t * g_s1 = yu.ptr(bo_hcu_y.ptr, 0, 2 + half, nw, t_off);
-                    const uint8_t * g_s2 = yu.ptr(bo_hcu_y.ptr, 1, 0 + half, nw, t_off);
-                    const uint8_t * g_s3 = yu.ptr(bo_hcu_y.ptr, 1, 2 + half, nw, t_off);
+                    const uint8_t * g_s0 = yu.ptr(hcu_y, 0, 0 + half, nw, t_off);
+                    const uint8_t * g_s1 = yu.ptr(hcu_y, 0, 2 + half, nw, t_off);
+                    const uint8_t * g_s2 = yu.ptr(hcu_y, 1, 0 + half, nw, t_off);
+                    const uint8_t * g_s3 = yu.ptr(hcu_y, 1, 2 + half, nw, t_off);
                     const int kb0 = nws * 4;
                     const size_t xk0 = (size_t) (kb0 + 0) * 144;
                     const size_t xk1 = (size_t) (kb0 + 1) * 144;
@@ -2535,12 +2612,251 @@ static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
                         }
                     }
                 }
-                stream_copy_64(bo_cur_dense_a.ptr + (size_t) c * col_stride + off_in_col, tile, tile_bytes);
+                stream_copy_64(cur_a + (size_t) c * cur_cstride + cur_off, tile, tile_bytes);
             }
         }
         _mm_sfence();
     }
+}
+
+// Write zeros to passes [p_from, p_to) of a dense A buffer with P passes (passes that hold no tokens).
+static void hc_zero_cur_passes(uint8_t * cur_a, int P, int p_from, int p_to, int n_threads) {
+    if (p_from >= p_to) return;
+    const size_t pass_b  = (size_t) 4 * HC_A_OBJ;
+    const size_t cstride = (size_t) P * pass_b;
+    const size_t span    = (size_t) (p_to - p_from) * pass_b;
+    #pragma omp parallel num_threads(n_threads)
+    {
+        #pragma omp for schedule(static)
+        for (int c = 0; c < 8; ++c) {
+            stream_zero_64(cur_a + (size_t) c * cstride + (size_t) p_from * pass_b, span);
+        }
+        _mm_sfence();
+    }
+}
+
+// Invalidate the first n_pass passes of a dense Y buffer (layout [nt][ys][nc][p][nw][rpj]).
+static void invalidate_y_passes(uint8_t * base, const DenseYLayout & y, int n_pass, int n_threads) {
+    const int    n_seg = y.nt * y.YS * y.NC;
+    const size_t n_ln  = (size_t) n_pass * y.p_bytes / 64;
+    #pragma omp parallel num_threads(n_threads)
+    {
+        #pragma omp for collapse(2) schedule(static)
+        for (int sg = 0; sg < n_seg; ++sg) {
+            for (size_t ln = 0; ln < n_ln; ++ln) {
+                _mm_clflushopt(base + (size_t) sg * y.nc_bytes + ln * 64);
+            }
+        }
+        _mm_sfence();
+    }
+}
+
+static bool run_hc_mix_pipe(FullEngine & eng, int M, int P, float eps,
+                            const std::vector<float> & w_norm,
+                            xrt::bo & w_down, xrt::bo & w_up,
+                            BoBuf & bo_cur_dense_a,
+                            const PendingCombine & comb,
+                            uint8_t cur_flags,
+                            int n_threads);
+
+static bool run_hc_mix(FullEngine & eng, int M, int P, float eps,
+                       const std::vector<float> & w_norm,
+                       xrt::bo & w_down, xrt::bo & w_up,
+                       BoBuf & bo_cur_dense_a,
+                       const PendingCombine & comb,
+                       uint8_t cur_flags,
+                       int n_threads) {
+    // 3-chunk schedule only (more than 64 passes): the 2-chunk variant (8,193..16,384 tokens) is not verified yet
+    if (P == 84 && eng.hc_pipe_cur && (M + 255) / 256 > 64 &&
+        eng.kernels.count("w8_hc_down_p32") && eng.kernels.count("w8_hc_up_p32")) {
+        return run_hc_mix_pipe(eng, M, P, eps, w_norm, w_down, w_up, bo_cur_dense_a, comb, cur_flags, n_threads);
+    }
+    const double t0 = now_ms();
+    const std::string p_suf = "_p" + std::to_string(P);
+    auto & k_dn = eng.kernels.at("w8_hc_down" + p_suf);
+    auto & k_up = eng.kernels.at("w8_hc_up"   + p_suf);
+
+    auto & bo_hcd_a = eng.get_bo("shared_198a", k_dn.bo_sizes[0]);
+    auto & bo_hcd_y = eng.get_bo("hcd_y",       k_dn.bo_sizes[2]);
+    auto & bo_hcu_a = eng.get_bo("hcu_a",       k_up.bo_sizes[0]);
+    auto & bo_hcu_y = eng.get_bo("shared_198b", k_up.bo_sizes[2]);
+
+    HcChunk ch;
+    ch.p0    = 0;
+    ch.pc    = P;
+    ch.hcd_a = bo_hcd_a.ptr;
+    ch.hcd_y = bo_hcd_y.ptr;
+    ch.hcu_a = bo_hcu_a.ptr;
+    ch.hcu_y = bo_hcu_y.ptr;
+    const int n_tiles = P * 16;
+
+    // Step 1: pending combine into res_hc + grouped RMS norm -> bo_hcd_a
+    hc_step_prep(eng, M, P, eps, w_norm, comb, ch, 0, n_tiles, true, n_threads);
+    const double t1 = now_ms();
+    eng.stats.hc_prep_ms += (t1 - t0);
+
+    // Step 2: NPU w8_hc_down + invalidate
+    k_dn.run.set_arg(0, bo_hcd_a.bo);
+    k_dn.run.set_arg(1, w_down);
+    k_dn.run.set_arg(2, bo_hcd_y.bo);
+    k_dn.run.start();
+    if (k_dn.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    invalidate_from_device(bo_hcd_y.ptr, k_dn.bo_sizes[2], n_threads);
+    const double t2 = now_ms();
+    eng.stats.hc_npu_dn_ms += (t2 - t1);
+
+    // Step 3: inject + silu(lo) -> bo_hcu_a
+    hc_step_mid(eng, M, ch, 0, n_tiles, n_threads);
+    const double t3 = now_ms();
+    eng.stats.hc_mid_ms += (t3 - t2);
+
+    // Step 4: NPU w8_hc_up + invalidate
+    k_up.run.set_arg(0, bo_hcu_a.bo);
+    k_up.run.set_arg(1, w_up);
+    k_up.run.set_arg(2, bo_hcu_y.bo);
+    k_up.run.start();
+    if (k_up.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    invalidate_from_device(bo_hcu_y.ptr, k_up.bo_sizes[2], n_threads);
+    const double t4 = now_ms();
+    eng.stats.hc_npu_up_ms += (t4 - t3);
+
+    // Step 5: gated mean -> bo_cur_dense_a (+ cur_bf16 / x_bfp_scratch)
+    hc_step_post(eng, M, P, ch, bo_cur_dense_a.ptr, cur_flags, 0, n_tiles, n_threads);
     eng.stats.hc_post_ms += (now_ms() - t4);
+    return true;
+}
+
+// Same math as run_hc_mix (same per-token results, bit for bit): the tokens are cut into chunks of 32 passes
+// (8,192 tokens) that run on the P = 32 kernels, and the CPU steps of one chunk run while the NPU runs w8_hc_down
+// or w8_hc_up of another chunk. One NPU run is in flight at a time. Chunk buffers: xn A x3, the others x2.
+static bool run_hc_mix_pipe(FullEngine & eng, int M, int P, float eps,
+                            const std::vector<float> & w_norm,
+                            xrt::bo & w_down, xrt::bo & w_up,
+                            BoBuf & bo_cur_dense_a,
+                            const PendingCombine & comb,
+                            uint8_t cur_flags,
+                            int n_threads) {
+    constexpr int PC = 32;
+    constexpr int T_CH = PC * 16;
+    auto & k_dn = eng.kernels.at("w8_hc_down_p32");
+    auto & k_up = eng.kernels.at("w8_hc_up_p32");
+    const int n_pass = (M + 255) / 256;
+    const int n_ch   = (n_pass + PC - 1) / PC;
+    GGML_ASSERT(n_ch >= 2 && n_ch <= 3);
+
+    BoBuf * a_bo[3];
+    BoBuf * dy_bo[2];
+    BoBuf * ua_bo[2];
+    BoBuf * uy_bo[2];
+    for (int k = 0; k < 3; ++k) a_bo[k] = &eng.get_bo("hcp_a" + std::to_string(k), k_dn.bo_sizes[0]);
+    for (int k = 0; k < 2; ++k) {
+        dy_bo[k] = &eng.get_bo("hcp_dy" + std::to_string(k), k_dn.bo_sizes[2]);
+        ua_bo[k] = &eng.get_bo("hcp_ua" + std::to_string(k), k_up.bo_sizes[0]);
+        uy_bo[k] = &eng.get_bo("hcp_uy" + std::to_string(k), k_up.bo_sizes[2]);
+    }
+    HcChunk ch[3];
+    int vt[3] = { 0, 0, 0 }; // tiles of the chunk that hold tokens (tile ti holds tokens p0 * 256 + 16 * ti ..)
+    int vp[3] = { 0, 0, 0 }; // passes of the chunk that hold tokens
+    for (int k = 0; k < n_ch; ++k) {
+        ch[k].p0    = k * PC;
+        ch[k].pc    = PC;
+        ch[k].hcd_a = a_bo[k]->ptr;
+        ch[k].hcd_y = dy_bo[k & 1]->ptr;
+        ch[k].hcu_a = ua_bo[k & 1]->ptr;
+        ch[k].hcu_y = uy_bo[k & 1]->ptr;
+        vt[k] = std::min(T_CH, (M - ch[k].p0 * 256 + 15) / 16);
+        vp[k] = std::min(PC, n_pass - ch[k].p0);
+    }
+    // The padded tiles of the chunk A buffers are zeroed by the first HC of a call with a new M, then kept.
+    // The NPU rows are independent, so the old data of a padded row only changes that (unused) row.
+    const bool zero_pad = (eng.hc_pipe_zero_m != M);
+    const DenseYLayout yd(8, 4, 4, PC, 9);
+    const DenseYLayout yu(4, 2, 4, PC, 32);
+
+    xrt::run * in_flight = nullptr;
+    double * in_flight_stat = nullptr;
+    auto start_dn = [&](int k) {
+        k_dn.run.set_arg(0, a_bo[k]->bo);
+        k_dn.run.set_arg(1, w_down);
+        k_dn.run.set_arg(2, dy_bo[k & 1]->bo);
+        k_dn.run.start();
+        in_flight = &k_dn.run;
+        in_flight_stat = &eng.stats.hc_npu_dn_ms;
+    };
+    auto start_up = [&](int k) {
+        k_up.run.set_arg(0, ua_bo[k & 1]->bo);
+        k_up.run.set_arg(1, w_up);
+        k_up.run.set_arg(2, uy_bo[k & 1]->bo);
+        k_up.run.start();
+        in_flight = &k_up.run;
+        in_flight_stat = &eng.stats.hc_npu_up_ms;
+    };
+    auto wait_npu = [&]() -> bool {
+        const double tw = now_ms();
+        const bool ok = in_flight->wait() == ERT_CMD_STATE_COMPLETED;
+        *in_flight_stat += now_ms() - tw;
+        in_flight = nullptr;
+        return ok;
+    };
+    // Tile ranges hold tokens only, so the static OpenMP split stays balanced; padded tiles are done apart.
+    auto prep = [&](int k, int ti0, int ti1) {
+        const double t = now_ms();
+        hc_step_prep(eng, M, P, eps, w_norm, comb, ch[k], ti0, ti1, true, n_threads);
+        if (ti1 == vt[k] && zero_pad && vt[k] < T_CH) {
+            hc_step_prep(eng, M, P, eps, w_norm, comb, ch[k], vt[k], T_CH, true, n_threads);
+        }
+        eng.stats.hc_prep_ms += now_ms() - t;
+    };
+    auto mid = [&](int k) {
+        const double t = now_ms();
+        invalidate_y_passes(ch[k].hcd_y, yd, vp[k], n_threads);
+        const double t1 = now_ms();
+        eng.stats.hc_npu_dn_ms += t1 - t;
+        hc_step_mid(eng, M, ch[k], 0, vt[k], n_threads);
+        if (zero_pad && vt[k] < T_CH) hc_step_mid(eng, M, ch[k], vt[k], T_CH, n_threads);
+        eng.stats.hc_mid_ms += now_ms() - t1;
+    };
+    auto inv_up = [&](int k) {
+        const double t = now_ms();
+        invalidate_y_passes(ch[k].hcu_y, yu, vp[k], n_threads);
+        eng.stats.hc_npu_up_ms += now_ms() - t;
+    };
+    auto post = [&](int k, int ti0, int ti1) {
+        const double t = now_ms();
+        hc_step_post(eng, M, P, ch[k], bo_cur_dense_a.ptr, cur_flags, ti0, ti1, n_threads);
+        eng.stats.hc_post_ms += now_ms() - t;
+    };
+
+    if (n_ch == 3) {
+        // NPU order dn0 dn1 up0 dn2 up1 up2; prep2 and post0 are cut in two to fill the NPU runs.
+        const int h2 = vt[2] / 2;
+        const int h0 = vt[0] / 2;
+        prep(0, 0, vt[0]);
+        start_dn(0); prep(1, 0, vt[1]);                       if (!wait_npu()) return false;
+        start_dn(1); mid(0); prep(2, 0, h2);                  if (!wait_npu()) return false;
+        start_up(0); prep(2, h2, vt[2]);                      if (!wait_npu()) return false;
+        start_dn(2); inv_up(0); mid(1); post(0, 0, h0);       if (!wait_npu()) return false;
+        start_up(1); mid(2); post(0, h0, vt[0]);              if (!wait_npu()) return false;
+        start_up(2); inv_up(1); post(1, 0, vt[1]);            if (!wait_npu()) return false;
+        inv_up(2); post(2, 0, vt[2]);
+    } else {
+        prep(0, 0, vt[0]);
+        start_dn(0); prep(1, 0, vt[1]);                       if (!wait_npu()) return false;
+        start_dn(1); mid(0);                                  if (!wait_npu()) return false;
+        start_up(0); mid(1);                                  if (!wait_npu()) return false;
+        start_up(1); inv_up(0); post(0, 0, vt[0]);            if (!wait_npu()) return false;
+        inv_up(1); post(1, 0, vt[1]);
+    }
+    // Next-op dense A: zero the tiles of the last chunk past the tokens, and the passes past the last chunk.
+    {
+        const double t = now_ms();
+        const int kl = n_ch - 1;
+        const int t_end = std::min(T_CH, (P - ch[kl].p0) * 16);
+        if (vt[kl] < t_end) hc_step_post(eng, M, P, ch[kl], bo_cur_dense_a.ptr, cur_flags, vt[kl], t_end, n_threads);
+        hc_zero_cur_passes(bo_cur_dense_a.ptr, P, n_ch * PC, P, n_threads);
+        eng.stats.hc_post_ms += now_ms() - t;
+    }
+    eng.hc_pipe_zero_m = M;
     return true;
 }
 
@@ -2550,6 +2866,7 @@ static void hc_combine_moe_flat(FullEngine & eng, const uint8_t * bo_sdn_y, int 
     const DenseYLayout ysd(4, 2, 1, P, 32);
     uint16_t * res_hc_base = eng.res_hc_ptr();
     const uint16_t * moe_flat_base = eng.moe_y_flat_ptr();
+    const bool flat_bfp = eng.moe_flat_bfp_cur;
     #pragma omp parallel for num_threads(n_threads) schedule(static)
     for (int t = 0; t < M; ++t) {
         const float * inj = eng.inject.data() + (size_t) t * 4;
@@ -2560,6 +2877,14 @@ static void hc_combine_moe_flat(FullEngine & eng, const uint8_t * bo_sdn_y, int 
         const __m512 vg  = _mm512_set1_ps(eng.shexp_gate[t]);
         const size_t r_off = ysd.row_off(t);
         const uint16_t * ym0 = moe_flat_base + (size_t) t * TOP_K * D_MODEL;
+        const uint8_t * yb = reinterpret_cast<const uint8_t *>(moe_flat_base) + (size_t) t * TOP_K * MOE_ROW_BFP_B;
+        auto ldk = [&](int k, int d, int h) -> __m512 {
+            if (flat_bfp) {
+                const uint8_t * g = yb + (size_t) k * MOE_ROW_BFP_B + (size_t) (d >> 5) * 36 + (size_t) h * 18;
+                return decode_bfp8_16(g, g + 9);
+            }
+            return bf16_load16(ym0 + (size_t) k * D_MODEL + d + h * 16);
+        };
         const float * ws = eng.top_ws.data() + (size_t) t * TOP_K;
         const __m512 w0 = _mm512_set1_ps(ws[0]), w1 = _mm512_set1_ps(ws[1]);
         const __m512 w2 = _mm512_set1_ps(ws[2]), w3 = _mm512_set1_ps(ws[3]);
@@ -2579,23 +2904,23 @@ static void hc_combine_moe_flat(FullEngine & eng, const uint8_t * bo_sdn_y, int 
                 const int d = nt_i * 1024 + nw * 32;
                 __m512 v0 = _mm512_mul_ps(decode_bfp8_16(ps +   0, ps + 144), vg);
                 __m512 v1 = _mm512_mul_ps(decode_bfp8_16(ps + 288, ps + 432), vg);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 0 * D_MODEL + d +  0), w0, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 1 * D_MODEL + d +  0), w1, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 2 * D_MODEL + d +  0), w2, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 3 * D_MODEL + d +  0), w3, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 4 * D_MODEL + d +  0), w4, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 5 * D_MODEL + d +  0), w5, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 6 * D_MODEL + d +  0), w6, v0);
-                v0 = _mm512_fmadd_ps(bf16_load16(ym0 + 7 * D_MODEL + d +  0), w7, v0);
+                v0 = _mm512_fmadd_ps(ldk(0, d, 0), w0, v0);
+                v0 = _mm512_fmadd_ps(ldk(1, d, 0), w1, v0);
+                v0 = _mm512_fmadd_ps(ldk(2, d, 0), w2, v0);
+                v0 = _mm512_fmadd_ps(ldk(3, d, 0), w3, v0);
+                v0 = _mm512_fmadd_ps(ldk(4, d, 0), w4, v0);
+                v0 = _mm512_fmadd_ps(ldk(5, d, 0), w5, v0);
+                v0 = _mm512_fmadd_ps(ldk(6, d, 0), w6, v0);
+                v0 = _mm512_fmadd_ps(ldk(7, d, 0), w7, v0);
 
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 0 * D_MODEL + d + 16), w0, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 1 * D_MODEL + d + 16), w1, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 2 * D_MODEL + d + 16), w2, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 3 * D_MODEL + d + 16), w3, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 4 * D_MODEL + d + 16), w4, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 5 * D_MODEL + d + 16), w5, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 6 * D_MODEL + d + 16), w6, v1);
-                v1 = _mm512_fmadd_ps(bf16_load16(ym0 + 7 * D_MODEL + d + 16), w7, v1);
+                v1 = _mm512_fmadd_ps(ldk(0, d, 1), w0, v1);
+                v1 = _mm512_fmadd_ps(ldk(1, d, 1), w1, v1);
+                v1 = _mm512_fmadd_ps(ldk(2, d, 1), w2, v1);
+                v1 = _mm512_fmadd_ps(ldk(3, d, 1), w3, v1);
+                v1 = _mm512_fmadd_ps(ldk(4, d, 1), w4, v1);
+                v1 = _mm512_fmadd_ps(ldk(5, d, 1), w5, v1);
+                v1 = _mm512_fmadd_ps(ldk(6, d, 1), w6, v1);
+                v1 = _mm512_fmadd_ps(ldk(7, d, 1), w7, v1);
 
                 const __m512 n0a = _mm512_fmadd_ps(v0, iw0, fp16_load16(r0 + d +  0));
                 const __m512 n0b = _mm512_fmadd_ps(v1, iw0, fp16_load16(r0 + d + 16));
@@ -5170,7 +5495,7 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
                 auto & prv_dy = ((bi - 1) & 1) ? dy1 : dy0;
                 const double tu = trace ? now_ms() : 0.0;
                 unpack_moe_dn_to_flat(prv_dy.ptr, prv.tslots.data(), prv.exp_lens,
-                                      prv.nj, moe_flat_u8, prv.NC, prv.RP, prv.P_b, n_threads);
+                                      prv.nj, moe_flat_u8, prv.NC, prv.RP, prv.P_b, n_threads, eng.moe_flat_bfp_cur);
                 if (trace) bt[bi - 1].unpack = now_ms() - tu;
             }
             if (bi + 1 < n_b) wcopy_dn(bi + 1);
@@ -5189,7 +5514,7 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
         auto & lst_dy = ((n_b - 1) & 1) ? dy1 : dy0;
         const double tu = trace ? now_ms() : 0.0;
         unpack_moe_dn_to_flat(lst_dy.ptr, lst.tslots.data(), lst.exp_lens,
-                              lst.nj, moe_flat_u8, lst.NC, lst.RP, lst.P_b, n_threads);
+                              lst.nj, moe_flat_u8, lst.NC, lst.RP, lst.P_b, n_threads, eng.moe_flat_bfp_cur);
         if (trace) bt[n_b - 1].unpack = now_ms() - tu;
     } else {
         // Step 3: Phase A — All MoE GU buckets (NPU(bi) || CPU prep_gu(bi+1) + prep_dn(0) behind bi=n_b-1!)
@@ -5259,7 +5584,7 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
                     auto & prv_dy = ((bi - 1) & 1) ? dy1 : dy0;
                     const double tu = trace ? now_ms() : 0.0;
                     unpack_moe_dn_to_flat(prv_dy.ptr, prv.tslots.data(), prv.exp_lens,
-                                          prv.nj, moe_flat_u8, prv.NC, prv.RP, prv.P_b, n_threads);
+                                          prv.nj, moe_flat_u8, prv.NC, prv.RP, prv.P_b, n_threads, eng.moe_flat_bfp_cur);
                     if (trace) bt[bi - 1].unpack = now_ms() - tu;
                 }
                 if (bi + 1 < n_b) {
@@ -5283,7 +5608,7 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
             auto & lst_dy = ((n_b - 1) & 1) ? dy1 : dy0;
             const double tu = trace ? now_ms() : 0.0;
             unpack_moe_dn_to_flat(lst_dy.ptr, lst.tslots.data(), lst.exp_lens,
-                                  lst.nj, moe_flat_u8, lst.NC, lst.RP, lst.P_b, n_threads);
+                                  lst.nj, moe_flat_u8, lst.NC, lst.RP, lst.P_b, n_threads, eng.moe_flat_bfp_cur);
             if (trace) bt[n_b - 1].unpack = now_ms() - tu;
         }
     }
@@ -5311,7 +5636,8 @@ static bool run_layer_ffn(FullEngine & eng, const LayerWeights & lw,
             const int64_t n_rows = (int64_t) M * TOP_K;  // one 4 KiB BF16 row (2048 x 2 B) per token slot
             #pragma omp parallel for num_threads(n_threads) reduction(^:yhash) schedule(static)
             for (int64_t r = 0; r < n_rows; ++r) {
-                const uint64_t * line = y64 + (size_t) r * 512 + (size_t) (r % 64) * 8;
+                const uint64_t * line = eng.moe_flat_bfp_cur ? (y64 + (size_t) r * (MOE_ROW_BFP_B / 8) + (size_t) (r % 36) * 8)
+                                                             : (y64 + (size_t) r * 512 + (size_t) (r % 64) * 8);
                 uint64_t h = 1469598103934665603ULL ^ (uint64_t) r;
                 for (int q = 0; q < 8; ++q) h = (h ^ line[q]) * 1099511628211ULL;
                 h ^= h >> 31; h *= 0x9e3779b97f4a7c15ULL; h ^= h >> 29;
@@ -5425,6 +5751,19 @@ bool llama_xdna_full_prefill_run(
     mctx_base->apply();
 
     const double t_all0 = now_ms();
+    const FullStats st0 = eng.stats;
+    eng.hc_pipe_cur = cfg.hc_pipe;
+    eng.moe_flat_bfp_cur = cfg.moe_flat_bfp != 0;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_HC_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int v = 0, w = 0;
+            const int n = std::fscanf(cf, "%d %d", &v, &w);
+            if (n >= 1) eng.hc_pipe_cur = v;
+            if (n >= 2) eng.moe_flat_bfp_cur = (w != 0);
+            std::fclose(cf);
+        }
+    }
+    uint64_t logits_hash = 0;
     const auto & model = lctx.model;
     const auto & hp    = model.hparams;
     const auto & cp    = lctx.cparams;
@@ -5435,7 +5774,7 @@ bool llama_xdna_full_prefill_run(
 
     // Ensure host scratch allocations (already pre-allocated & pre-touched at P=84 in ensure_weights()!)
     eng.res_hc.alloc((size_t) M * HC_DIM * sizeof(uint16_t));
-    eng.moe_y_flat.alloc((size_t) M * TOP_K * D_MODEL * sizeof(uint16_t));
+    eng.moe_y_flat.reserve((size_t) M * TOP_K * (eng.moe_flat_bfp_cur ? MOE_ROW_BFP_B : MOE_ROW_BF16_B));
     eng.inject.resize((size_t) M * HC);
     eng.cur_f32.resize((size_t) M * D_MODEL);
     eng.cur_bf16.resize((size_t) M * D_MODEL);
@@ -5601,6 +5940,19 @@ bool llama_xdna_full_prefill_run(
     // Stage 6: Final Outputs (Layer 39 already flushed directly to FP32 eng.ple_normed -> ZERO conversion!)
     const double thd0 = now_ms();
     const float * final_hc_f32 = reinterpret_cast<const float *>(eng.ple_normed.ptr);
+    uint64_t out_hash = 0;
+    if (cfg.profile) {
+        // Hash of the trunk output (all rows, 64 B per row at a rotating offset) for bit-exact A/B checks.
+        const uint64_t * f64 = reinterpret_cast<const uint64_t *>(final_hc_f32);
+        #pragma omp parallel for num_threads(n_threads) reduction(^:out_hash) schedule(static)
+        for (int t = 0; t < M; ++t) {
+            const uint64_t * line = f64 + (size_t) t * (HC_DIM / 2) + (size_t) (t % (HC_DIM / 16)) * 8;
+            uint64_t h = 1469598103934665603ULL ^ (uint64_t) t;
+            for (int q = 0; q < 8; ++q) h = (h ^ line[q]) * 1099511628211ULL;
+            h ^= h >> 31; h *= 0x9e3779b97f4a7c15ULL; h ^= h >> 29;
+            out_hash ^= h;
+        }
+    }
 
     // 6a. Write h_nextn (MTP GPU Draft handoff — direct FP32 upload via run-coalesced SDMA!)
     if (write_h_nextn && lctx.h_nextn_dev != nullptr) {
@@ -5723,6 +6075,12 @@ bool llama_xdna_full_prefill_run(
 
         if (n_outputs > 0) {
             maybe_dump_f32("logits_last", logits_out + (size_t) (n_outputs - 1) * wp.n_vocab, (size_t) wp.n_vocab);
+            if (cfg.profile) {
+                const uint32_t * lb = reinterpret_cast<const uint32_t *>(logits_out + (size_t) (n_outputs - 1) * wp.n_vocab);
+                uint64_t h = 1469598103934665603ull;
+                for (int64_t v = 0; v < wp.n_vocab; ++v) { h ^= lb[v]; h *= 1099511628211ull; }
+                logits_hash = h;
+            }
         }
     }
 
@@ -5733,8 +6091,14 @@ bool llama_xdna_full_prefill_run(
     eng.stats.total_ms += (t_end - t_all0);
 
     if (cfg.profile) {
-        std::fprintf(stderr, "[XDNA-FULL-PREFILL] M=%d (P=%d n_past=%d npu_fa=%d) -> %.1f ms (%.1f tok/s, 0%% GPU)\n",
-                     M, P, kmeta.n_past, (int) kmeta.is_prefix_contiguous, t_end - t_all0, M * 1000.0 / (t_end - t_all0));
+        std::fprintf(stderr, "[XDNA-FULL-PREFILL] M=%d (P=%d n_past=%d npu_fa=%d) -> %.1f ms (%.1f tok/s, 0%% GPU)"
+                     " | hc=%.1f (prep=%.1f dn=%.1f mid=%.1f up=%.1f post=%.1f) moe=%.1f | hc_pipe=%d out=%016llx logits=%016llx\n",
+                     M, P, kmeta.n_past, (int) kmeta.is_prefix_contiguous, t_end - t_all0, M * 1000.0 / (t_end - t_all0),
+                     eng.stats.hc_ms - st0.hc_ms, eng.stats.hc_prep_ms - st0.hc_prep_ms,
+                     eng.stats.hc_npu_dn_ms - st0.hc_npu_dn_ms, eng.stats.hc_mid_ms - st0.hc_mid_ms,
+                     eng.stats.hc_npu_up_ms - st0.hc_npu_up_ms, eng.stats.hc_post_ms - st0.hc_post_ms,
+                     (eng.stats.moe_gu_ms + eng.stats.moe_dn_ms) - (st0.moe_gu_ms + st0.moe_dn_ms),
+                     eng.hc_pipe_cur, (unsigned long long) out_hash, (unsigned long long) logits_hash);
     }
     return true;
 }
