@@ -781,8 +781,9 @@ struct FullCfg {
     int moe_plan = 3;
     // HC step: 0 = one run over all tokens, 1 = 3 token chunks on the P = 32 kernels, the CPU steps of one chunk overlap the NPU runs of another (P = 84 calls with more than 64 passes; same results as 0). LLAMA_XDNA_HC_PIPE=0 turns it off.
     // 2 / 3 (V18 ELF, P = 84 calls): the gated mean (post step) runs on the NPU, fused into hc_up (hc_upgm, writes the
-    // next op's dense A); 2 = one run over all tokens, 3 = 28-pass chunks with the CPU steps overlapping the NPU runs.
-    int hc_pipe = 1;
+    // next op's dense A); 2 = one run over all tokens, 3 = 28-pass chunks with the CPU steps overlapping the NPU runs (default).
+    // Without the V18 kernels in the ELF, modes 2 / 3 run as mode 1.
+    int hc_pipe = 3;
     // MoE DN rows staged for the combine: 0 = BF16 (4,096 B per row), 1 = the NPU BFP16 blocks (2,304 B per row).
     // Both hold the same values (BFP16 -> BF16 is exact), so the combine results are the same. LLAMA_XDNA_MOE_FLAT_BFP=0 turns it off.
     int moe_flat_bfp = 1;
@@ -840,7 +841,11 @@ static const FullCfg & get_cfg() {
         if (const char * v = std::getenv("LLAMA_XDNA_FULL_ELF"); v && v[0] != '\0') {
             cfg.elf_path = v;
         } else {
-            cfg.elf_path = hdir + "/.cache/qwen4-npu-prefill/qwen4_llama_prefill_v16_elf/qwen4_llama_prefill_v16.elf";
+            // V18a = V16 kernels + hc_upgm with the LUT sigmoid (HC modes 2 / 3); V16 when it is not built
+            cfg.elf_path = hdir + "/.cache/qwen4-npu-prefill/qwen4_llama_v18a_elf/qwen4_llama_v18a.elf";
+            if (!fs::exists(cfg.elf_path)) {
+                cfg.elf_path = hdir + "/.cache/qwen4-npu-prefill/qwen4_llama_prefill_v16_elf/qwen4_llama_prefill_v16.elf";
+            }
         }
         if (const char * v = std::getenv("LLAMA_XDNA_CACHE_DIR"); v && v[0] != '\0') {
             cfg.cache_dir = v;
