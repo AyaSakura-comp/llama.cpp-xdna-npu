@@ -784,6 +784,9 @@ struct FullCfg {
     // next op's dense A); 2 = one run over all tokens, 3 = 28-pass chunks with the CPU steps overlapping the NPU runs (default).
     // Without the V18 kernels in the ELF, modes 2 / 3 run as mode 1.
     int hc_pipe = 3;
+    // HC mode 3 runs hc_upgml (V22 ELF): the post cores get the sigmoid tables by DMA from a 16 KiB BO instead of as
+    // initialized data in the PDI that every launch rewrites. Same results. LLAMA_XDNA_HC_LS=0 turns it off.
+    int hc_ls = 1;
     // MoE DN rows staged for the combine: 0 = BF16 (4,096 B per row), 1 = the NPU BFP16 blocks (2,304 B per row).
     // Both hold the same values (BFP16 -> BF16 is exact), so the combine results are the same. LLAMA_XDNA_MOE_FLAT_BFP=0 turns it off.
     int moe_flat_bfp = 1;
@@ -800,6 +803,12 @@ struct FullCfg {
     int qsa_fused_q = 1;
     // MTP drafter prompt catch-up on the NPU (LLAMA_XDNA_MTP_NPU; LLAMA_XDNA_MTP_CTL names a file with 0 / 1 per call)
     int mtp_npu = 1;
+    // GDN output gate on the NPU (V20 ELF): w8_gdn_qkvz drains Z in the ZI layout, gdn_onorm reads O (bo_go) and Z
+    // (bo_qkv_y) and writes the w8_out2k A. 1 = gdn_wy, gdn_onorm and w8_out2k queued back to back, 2 = the same
+    // with a host wait after each run (check), 3 = 1 with gdn_onorml (V21 ELF: sigmoid tables by DMA, not in the PDI;
+    // runs as 1 without it), 0 = CPU. LLAMA_XDNA_GDN_ONORM; LLAMA_XDNA_GDN_CTL names a file with the value read per
+    // call (A/B).
+    int gdn_onorm = 3;
 };
 
 static const FullCfg & get_cfg() {
@@ -846,6 +855,9 @@ static const FullCfg & get_cfg() {
         if (const char * v = std::getenv("LLAMA_XDNA_HC_PIPE"); v && v[0] != '\0') {
             cfg.hc_pipe = std::atoi(v);
         }
+        if (const char * v = std::getenv("LLAMA_XDNA_HC_LS"); v && v[0] != '\0') {
+            cfg.hc_ls = std::atoi(v);
+        }
         if (const char * v = std::getenv("LLAMA_XDNA_MOE_FLAT_BFP"); v && v[0] != '\0') {
             cfg.moe_flat_bfp = std::atoi(v);
         }
@@ -858,6 +870,9 @@ static const FullCfg & get_cfg() {
         if (const char * v = std::getenv("LLAMA_XDNA_QSA_FUSED_Q"); v && v[0] != '\0') {
             cfg.qsa_fused_q = std::atoi(v);
         }
+        if (const char * v = std::getenv("LLAMA_XDNA_GDN_ONORM"); v && v[0] != '\0') {
+            cfg.gdn_onorm = std::atoi(v);
+        }
         if (const char * v = std::getenv("LLAMA_XDNA_RTR_RESCORE"); v && v[0] != '\0') {
             cfg.rtr_rescore = std::max(0, std::min(N_EXP, std::atoi(v)));
         }
@@ -866,10 +881,19 @@ static const FullCfg & get_cfg() {
         if (const char * v = std::getenv("LLAMA_XDNA_FULL_ELF"); v && v[0] != '\0') {
             cfg.elf_path = v;
         } else {
-            // V18a = V16 kernels + hc_upgm with the LUT sigmoid (HC modes 2 / 3); V16 when it is not built
-            cfg.elf_path = hdir + "/.cache/qwen4-npu-prefill/qwen4_llama_v18a_elf/qwen4_llama_v18a.elf";
-            if (!fs::exists(cfg.elf_path)) {
-                cfg.elf_path = hdir + "/.cache/qwen4-npu-prefill/qwen4_llama_prefill_v16_elf/qwen4_llama_prefill_v16.elf";
+            // newest built kernel set: V22 (+ HC post with streamed tables), V21 (+ GDN output gate with streamed
+            // tables), V20 (+ GDN output gate), V19 (+ router GEMM), V18a (+ HC post, LUT sigmoid), V16
+            const char * elfs[] = {
+                "/.cache/qwen4-npu-prefill/qwen4_llama_v22_elf/qwen4_llama_v22.elf",
+                "/.cache/qwen4-npu-prefill/qwen4_llama_v21_elf/qwen4_llama_v21.elf",
+                "/.cache/qwen4-npu-prefill/qwen4_llama_v20_elf/qwen4_llama_v20.elf",
+                "/.cache/qwen4-npu-prefill/qwen4_llama_v19_elf/qwen4_llama_v19.elf",
+                "/.cache/qwen4-npu-prefill/qwen4_llama_v18a_elf/qwen4_llama_v18a.elf",
+                "/.cache/qwen4-npu-prefill/qwen4_llama_prefill_v16_elf/qwen4_llama_prefill_v16.elf",
+            };
+            for (const char * e : elfs) {
+                cfg.elf_path = hdir + e;
+                if (fs::exists(cfg.elf_path)) break;
             }
         }
         if (const char * v = std::getenv("LLAMA_XDNA_CACHE_DIR"); v && v[0] != '\0') {
@@ -1258,6 +1282,7 @@ struct FullEngine {
     int hc_pipe_zero_m = -1; // M for which the padded tiles of the HC chunk A buffers hold zeros
     int hc_upgm_zero_m = -1; // same for the 28-pass chunk buffers of HC mode 3
     int hc_pipe_cur    = 0;  // HC mode of the current call (cfg.hc_pipe or LLAMA_XDNA_HC_CTL)
+    int hc_ls_cur      = 0;  // cfg.hc_ls or the 3rd LLAMA_XDNA_HC_CTL field for the current call
     int rtr_npu_cur    = 0;  // router on the NPU in the last FFN of the current call
     int qsa_fused_cur  = 1;  // cfg.qsa_fused_q, or the LLAMA_XDNA_QSA_CTL file, for the current call
     // ple_normed rows [0, hn_host_m) = h_nextn_dev rows [0, hn_host_m) written by the last trunk call (for the MTP catch-up)
@@ -1275,6 +1300,11 @@ struct FullEngine {
     std::vector<float>    cur_f32;       // [M, 2048] (used only for Layer-1 PLE emb gather)
     std::vector<uint16_t> cur_bf16;      // [M, 2048]
     std::vector<uint16_t> z_bf16;        // [M, 4096] (GDN Z or QSA gate)
+    // LUT sigmoid tables (16 KiB: lut_sig_ab, lut_sig_cd of lut_sig_tab.h) for the kernels that receive them by DMA
+    // instead of as initialized data in their PDI; loaded from lut_sig_tab.bin next to the ELF
+    std::vector<uint8_t> lut_sig_tab;
+    const uint8_t * onl_meta_filled = nullptr;   // META BO of gdn_onorml whose table part is written
+    const uint8_t * hc_lut_filled   = nullptr;   // table BO of hc_upgml that holds lut_sig_tab
     std::vector<float>    qsa_q_f32;     // [M, 4096]
     std::vector<float>    qsa_k_f32;     // [M, 512]
     std::vector<float>    qsa_v_f32;     // [M, 512]
@@ -1372,9 +1402,19 @@ struct FullEngine {
                 pos = rb + 1;
             }
             init_ok = !kernels.empty();
+            // sigmoid tables for the kernels that stream them in (written next to the ELF by the build)
+            {
+                const std::string tpath = fs::path(cfg.elf_path).parent_path().string() + "/lut_sig_tab.bin";
+                std::vector<uint8_t> t(16384);
+                if (FILE * tf = std::fopen(tpath.c_str(), "rb")) {
+                    if (std::fread(t.data(), 1, t.size(), tf) == t.size()) lut_sig_tab = std::move(t);
+                    std::fclose(tf);
+                }
+            }
             std::fprintf(stderr,
-                "[XDNA-FULL-PREFILL] Initialized AMD XDNA2 Full-Trunk V16 Engine (%zu kernels from %s) | min_m=%u | max_ubatch=%u | threads=%d | 0%% GPU prefill\n",
-                kernels.size(), cfg.elf_path.c_str(), cfg.min_m, cfg.max_ubatch, cfg.n_threads);
+                "[XDNA-FULL-PREFILL] Initialized AMD XDNA2 Full-Trunk V16 Engine (%zu kernels from %s) | min_m=%u | max_ubatch=%u | threads=%d | lut_sig_tab=%s | 0%% GPU prefill\n",
+                kernels.size(), cfg.elf_path.c_str(), cfg.min_m, cfg.max_ubatch, cfg.n_threads,
+                lut_sig_tab.empty() ? "no" : "yes");
         } catch (const std::exception & e) {
             std::fprintf(stderr, "[XDNA-FULL-PREFILL] Init failed: %s\n", e.what());
             init_ok = false;
@@ -3284,8 +3324,20 @@ static bool run_hc_mix_upgm_pipe(FullEngine & eng, int M, int P, float eps,
     constexpr int T_CH = PC * 16;
     constexpr int N_SUB = 8;
     auto & k_dn = eng.kernels.at("w8_hc_down2_p28");
-    KernelSlot * k_up[3] = { &eng.kernels.at("hc_upgm_p28_o0"), &eng.kernels.at("hc_upgm_p28_o28"),
-                             &eng.kernels.at("hc_upgm_p28_o56") };
+    const bool ls = eng.hc_ls_cur && eng.lut_sig_tab.size() == 16384 && eng.kernels.count("hc_upgml_p28_o0") &&
+                    eng.kernels.count("hc_upgml_p28_o28") && eng.kernels.count("hc_upgml_p28_o56");
+    const std::string up_name = ls ? "hc_upgml_p28_o" : "hc_upgm_p28_o";
+    KernelSlot * k_up[3] = { &eng.kernels.at(up_name + "0"), &eng.kernels.at(up_name + "28"),
+                             &eng.kernels.at(up_name + "56") };
+    BoBuf * lut_bo = nullptr;
+    if (ls) {
+        lut_bo = &eng.get_bo("hc_lut_tab", 16384);
+        if (eng.hc_lut_filled != lut_bo->ptr) {
+            stream_copy_64(lut_bo->ptr, eng.lut_sig_tab.data(), 16384);
+            _mm_sfence();
+            eng.hc_lut_filled = lut_bo->ptr;
+        }
+    }
     const int n_pass = (M + 255) / 256;
     const int n_ch   = (n_pass + PC - 1) / PC;
     GGML_ASSERT(P == 84 && n_ch >= 1 && n_ch <= 3);
@@ -3338,6 +3390,7 @@ static bool run_hc_mix_upgm_pipe(FullEngine & eng, int M, int P, float eps,
             r.set_arg(1, w_upgm);
             r.set_arg(2, a_bo[k]->bo);
             r.set_arg(3, bo_cur_dense_a.bo);
+            if (lut_bo) r.set_arg(4, lut_bo->bo);
             r.start();
         } else {
             k_dn.run.set_arg(0, a_bo[k]->bo);
@@ -3794,13 +3847,41 @@ static bool run_layer_ple(FullEngine & eng, const llama_model & model,
 // Stage 3: 30 GDN Layers (NPU w8_gdn_qkv + Stateful gdn_wy_v16 + w8_out2k!)
 // -----------------------------------------------------------------------------
 
+// GDN output gate on the NPU for this call: 0 = CPU, 1 = queued runs, 2 = host wait after each run (check),
+// 3 = queued runs of gdn_onorml (sigmoid tables streamed in with META instead of carried in the PDI).
+// 3 runs as 1 without gdn_onorml or lut_sig_tab.bin, 1 / 2 as 0 without the V20 kernels. `name` = the kernel to run.
+static int gdn_onorm_mode(const FullEngine & eng, int P, std::string & name) {
+    int on = get_cfg().gdn_onorm;
+    if (const char * ctl = std::getenv("LLAMA_XDNA_GDN_CTL"); ctl && ctl[0] != '\0') {
+        if (FILE * cf = std::fopen(ctl, "r")) {
+            int a = 0;
+            if (std::fscanf(cf, "%d", &a) == 1) on = a;
+            std::fclose(cf);
+        }
+    }
+    const std::string ps = "_p" + std::to_string(P);
+    if (on <= 0 || !eng.kernels.count("w8_gdn_qkvz" + ps)) return 0;
+    if (on >= 3) {
+        name = "gdn_onorml" + ps;
+        if (eng.kernels.count(name) && eng.lut_sig_tab.size() == 16384) return 3;
+        on = 1;
+    }
+    name = "gdn_onorm" + ps;
+    if (!eng.kernels.count(name)) return 0;
+    return on >= 2 ? 2 : 1;
+}
+
 static bool run_layer_gdn(FullEngine & eng, const LayerWeights & lw,
                           const llama_memory_recurrent_context * mctx_recr,
                           const llama_cparams & cparams,
                           int il, int M, int P, float eps,
                           BoBuf & bo_cur_dense_a, PendingCombine & pending, int n_threads) {
     const std::string p_suf = "_p" + std::to_string(P);
-    auto & k_qkv = eng.kernels.at("w8_gdn_qkv" + p_suf);
+    // onorm: w8_gdn_qkvz (Z in the ZI layout) + gdn_onorm on the NPU replace the Z stash, the bo_go invalidate
+    // and the CPU Step 4
+    std::string on_name;
+    const int onorm = gdn_onorm_mode(eng, P, on_name);
+    auto & k_qkv = eng.kernels.at((onorm ? "w8_gdn_qkvz" : "w8_gdn_qkv") + p_suf);
     auto & k_out = eng.kernels.at("w8_out2k"   + p_suf);
 
     int nchunks = 0;
@@ -3816,6 +3897,24 @@ static bool run_layer_gdn(FullEngine & eng, const LayerWeights & lw,
     auto & bo_so    = eng.get_bo("gdn_so",      k_wy.bo_sizes[4]);
     auto & bo_out_a = eng.get_bo("shared_100a", k_out.bo_sizes[0]);
     auto & bo_out_y = eng.get_bo("out2k_y",     k_out.bo_sizes[2]);
+    // gdn_onorm meta: ssm_norm (128 f32), eps, M; NT stores, so the NPU reads it without a sync.
+    // gdn_onorml: + the two sigmoid tables at 9,216 and 18,432 (written once per BO)
+    auto & bo_on_meta = eng.get_bo(onorm == 3 ? "gdn_onl_meta" : "gdn_on_meta", onorm == 3 ? 3 * 9216 : 9216);
+    if (onorm == 3 && eng.onl_meta_filled != bo_on_meta.ptr) {
+        stream_copy_64(bo_on_meta.ptr + 9216, eng.lut_sig_tab.data(), 8192);
+        stream_copy_64(bo_on_meta.ptr + 2 * 9216, eng.lut_sig_tab.data() + 8192, 8192);
+        _mm_sfence();
+        eng.onl_meta_filled = bo_on_meta.ptr;
+    }
+    if (onorm) {
+        alignas(64) uint8_t meta[576] = {};
+        std::memcpy(meta, lw.ssm_norm.data(), 128 * sizeof(float));
+        std::memcpy(meta + 512, &eps, sizeof(float));
+        const int32_t m32 = M;
+        std::memcpy(meta + 516, &m32, sizeof(int32_t));
+        stream_copy_64(bo_on_meta.ptr, meta, sizeof(meta));
+        _mm_sfence();
+    }
 
     // Step 1: Launch NPU w8_gdn_qkv ASYNC!
     const double t0 = now_ms();
@@ -4164,9 +4263,27 @@ static bool run_layer_gdn(FullEngine & eng, const LayerWeights & lw,
     k_wy.run.set_arg(4, bo_so.bo);
     k_wy.run.start();
 
+    // onorm: gdn_onorm (O from bo_go, Z from bo_qkv_y -> w8_out2k A) and w8_out2k run right behind gdn_wy on the
+    // NPU queue (mode 1); mode 2 starts them after a host wait instead
+    KernelSlot * k_on = onorm ? &eng.kernels.at(on_name) : nullptr;
+    auto start_onorm_out = [&]() {
+        k_on->run.set_arg(0, bo_go.bo);
+        k_on->run.set_arg(1, bo_qkv_y.bo);
+        k_on->run.set_arg(2, bo_on_meta.bo);
+        k_on->run.set_arg(3, bo_out_a.bo);
+        k_on->run.start();
+        if (onorm == 2 && k_on->run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+        k_out.run.set_arg(0, bo_out_a.bo);
+        k_out.run.set_arg(1, lw.w_out2k);
+        k_out.run.set_arg(2, bo_out_y.bo);
+        k_out.run.start();
+        return true;
+    };
+    if ((onorm == 1 || onorm == 3) && !start_onorm_out()) return false;
+
     // OVERLAPPED BEHIND NPU gdn_wy_v16:
     //   3a. Stash Z (nc 8..11 -> 4096 dims) from bo_qkv_y (dense_y_big, untouched by gdn_wy!) into eng.z_bf16
-    {
+    if (!onorm) {
         const int n_ch_live = (M + 15) / 16;
         #pragma omp parallel for num_threads(n_threads) schedule(static)
         for (int ch = 0; ch < n_ch_live; ++ch) {
@@ -4221,14 +4338,15 @@ static bool run_layer_gdn(FullEngine & eng, const LayerWeights & lw,
     }
 
     if (k_wy.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
-    invalidate_from_device(bo_go.ptr, k_wy.bo_sizes[3], n_threads);
+    if (!onorm) invalidate_from_device(bo_go.ptr, k_wy.bo_sizes[3], n_threads);
     invalidate_from_device(bo_so.ptr, k_wy.bo_sizes[4], n_threads);
     const double t3 = now_ms();
     eng.stats.gdn_wy_ms += (t3 - t2);
+    if (onorm == 2 && !start_onorm_out()) return false;
 
     // Step 4: Fused unpack(gdn_o) -> per-head RMSNorm(128, ssm_norm) * sigmoid(Z) -> NT-pack w8_out2k A BO (SPLIT_K=2)!
     // (S_final unpack + SDMA write is overlapped behind NPU w8_out2k below!)
-    {
+    if (!onorm) {
         const size_t tile_bytes = (size_t) 32 * 16 * 9; // 4,608 B
         const size_t a_obj      = (size_t) 4 * tile_bytes;
         const size_t col_stride = (size_t) P * 4 * a_obj;
@@ -4318,10 +4436,12 @@ static bool run_layer_gdn(FullEngine & eng, const LayerWeights & lw,
 
     // Step 5: Launch NPU w8_out2k ASYNC — overlap S_final unpack + SDMA write behind NPU (8.9 ms free!)
     // Defer hc_combine into the FFN run_hc_mix Step 1 (-16 GB res_hc DRAM saved!)
-    k_out.run.set_arg(0, bo_out_a.bo);
-    k_out.run.set_arg(1, lw.w_out2k);
-    k_out.run.set_arg(2, bo_out_y.bo);
-    k_out.run.start();
+    if (!onorm) {
+        k_out.run.set_arg(0, bo_out_a.bo);
+        k_out.run.set_arg(1, lw.w_out2k);
+        k_out.run.set_arg(2, bo_out_y.bo);
+        k_out.run.start();
+    }
 
     // OVERLAPPED BEHIND NPU w8_out2k: Unpack S_final from bo_so -> write to s_l[kv_head] via SDMA!
     {
@@ -4357,6 +4477,7 @@ static bool run_layer_gdn(FullEngine & eng, const LayerWeights & lw,
     }
 
     if (k_out.run.wait() != ERT_CMD_STATE_COMPLETED) return false;
+    if (k_on && k_on->run.wait() != ERT_CMD_STATE_COMPLETED) return false;
     invalidate_from_device(bo_out_y.ptr, k_out.bo_sizes[2], n_threads);
     pending = { COMB_OUT2K, bo_out_y.ptr };
     eng.stats.gdn_out_ms += (now_ms() - t3);
@@ -6490,13 +6611,15 @@ bool llama_xdna_full_prefill_run(
     eng.hn_host_valid = false;
     const FullStats st0 = eng.stats;
     eng.hc_pipe_cur = cfg.hc_pipe;
+    eng.hc_ls_cur = cfg.hc_ls;
     eng.moe_flat_bfp_cur = cfg.moe_flat_bfp != 0;
     if (const char * ctl = std::getenv("LLAMA_XDNA_HC_CTL"); ctl && ctl[0] != '\0') {
         if (FILE * cf = std::fopen(ctl, "r")) {
-            int v = 0, w = 0;
-            const int n = std::fscanf(cf, "%d %d", &v, &w);
+            int v = 0, w = 0, l = 0;
+            const int n = std::fscanf(cf, "%d %d %d", &v, &w, &l);
             if (n >= 1) eng.hc_pipe_cur = v;
             if (n >= 2) eng.moe_flat_bfp_cur = (w != 0);
+            if (n >= 3) eng.hc_ls_cur = l;
             std::fclose(cf);
         }
     }
@@ -6847,7 +6970,7 @@ bool llama_xdna_full_prefill_run(
 
     if (cfg.profile) {
         std::fprintf(stderr, "[XDNA-FULL-PREFILL] M=%d (P=%d n_past=%d npu_fa=%d) -> %.1f ms (%.1f tok/s, 0%% GPU)"
-                     " | hc=%.1f (prep=%.1f dn=%.1f mid=%.1f up=%.1f post=%.1f) moe=%.1f | hc_pipe=%d out=%016llx logits=%016llx"
+                     " | hc=%.1f (prep=%.1f dn=%.1f mid=%.1f up=%.1f post=%.1f) moe=%.1f | hc_pipe=%d hc_ls=%d out=%016llx logits=%016llx"
                      " | shx=%.1f [rtr=%.1f top=%.1f plan=%.1f sgu=%.1f swi=%.1f] rtr_npu=%d"
                      " gdn=%.1f [qkv=%.1f prep=%.1f wy=%.1f out=%.1f] qsa=%.1f [kvi=%.1f fa=%.1f out=%.1f]"
                      " emb=%.1f head=%.1f\n",
@@ -6856,7 +6979,7 @@ bool llama_xdna_full_prefill_run(
                      eng.stats.hc_npu_dn_ms - st0.hc_npu_dn_ms, eng.stats.hc_mid_ms - st0.hc_mid_ms,
                      eng.stats.hc_npu_up_ms - st0.hc_npu_up_ms, eng.stats.hc_post_ms - st0.hc_post_ms,
                      (eng.stats.moe_gu_ms + eng.stats.moe_dn_ms) - (st0.moe_gu_ms + st0.moe_dn_ms),
-                     eng.hc_pipe_cur, (unsigned long long) out_hash, (unsigned long long) logits_hash,
+                     eng.hc_pipe_cur, eng.hc_ls_cur, (unsigned long long) out_hash, (unsigned long long) logits_hash,
                      eng.stats.ffn_shexp_rtr_ms - st0.ffn_shexp_rtr_ms,
                      eng.stats.ffn_rtr_ms - st0.ffn_rtr_ms, eng.stats.ffn_top_ms - st0.ffn_top_ms,
                      eng.stats.ffn_plan_ms - st0.ffn_plan_ms, eng.stats.ffn_sgu_wait_ms - st0.ffn_sgu_wait_ms,
@@ -6956,10 +7079,13 @@ bool llama_xdna_mtp_prefill_run(llama_context & lctx, const llama_ubatch & ubatc
     const float eps = hp.f_norm_rms_eps;
     const int n_threads = cfg.n_threads;
     eng.hc_pipe_cur = cfg.hc_pipe;
+    eng.hc_ls_cur = cfg.hc_ls;
     if (const char * ctl = std::getenv("LLAMA_XDNA_HC_CTL"); ctl && ctl[0] != '\0') {
         if (FILE * cf = std::fopen(ctl, "r")) {
-            int v = 0;
-            if (std::fscanf(cf, "%d", &v) == 1) eng.hc_pipe_cur = v;
+            int v = 0, w = 0, l = 0;
+            const int n = std::fscanf(cf, "%d %d %d", &v, &w, &l);
+            if (n >= 1) eng.hc_pipe_cur = v;
+            if (n >= 3) eng.hc_ls_cur = l;
             std::fclose(cf);
         }
     }
